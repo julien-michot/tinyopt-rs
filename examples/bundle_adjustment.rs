@@ -111,8 +111,8 @@ fn accumulate(x: &[f64], grad: Option<&mut Vx>, h: Option<&mut SparseMat>) -> Co
 
     let truth = truth();
     // Priors keep the gauge fixed.
-    for i in 0..NCAM * CAM {
-        add_row(&[(i, 1.0)], truth.values[i], &mut cost);
+    for (i, &val) in truth.values.iter().enumerate().take(NCAM * CAM) {
+        add_row(&[(i, 1.0)], val, &mut cost);
     }
     for j in 0..NPOINT * POINT {
         let i = NCAM * CAM + j;
