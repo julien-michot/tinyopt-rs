@@ -50,7 +50,7 @@ log = "0.4"
 
 nalgebra = { version = "0.35", optional = true }
 faer = { version = "0.24", optional = true }
-num-dual = { version = "0.15", optional = true }
+num-dual = { version = "0.16", optional = true }
 rayon = { version = "1.10", optional = true }
 
 [dev-dependencies]
