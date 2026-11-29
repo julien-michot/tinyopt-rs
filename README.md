@@ -62,12 +62,12 @@ cargo add tinyopt
 Or add it manually to your `Cargo.toml`:
 ```toml
 [dependencies]
-tinyopt = "0.8.1"
+tinyopt = "0.8.3"
 ```
 Or in your `pixi.toml` (once it is merged to conda-forge):
 ```toml
 [dependencies]
-tinyopt-rs = "0.8.1"
+tinyopt-rs = "0.8.3"
 ```
 Note: in conda-forge, `tinyopt` will be the cpp/py/js version while `tinyopt-rs` will install the rust version (this repo).
 
