@@ -1,5 +1,7 @@
 # Tinyopt (rust version)
 
+![Tinyopt Optimizer](data/tinyopt.jpeg)
+
 A lightweight, Rust native optimization library for unconstrained optimization and
 non-linear least squares, with **dense**, **sparse**, **block-tridiagonal** and
 **block-sparse** Hessians. It is the Rust counterpart of
