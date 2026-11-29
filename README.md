@@ -1,5 +1,12 @@
-# Tinyopt (rust version)
+![Tinyopt Builds](https://github.com/julien-michot/tinyopt-rs/actions/workflows/ci.yml/badge.svg)
+[![Crates.io Version](https://img.shields.io/crates/v/tinyopt.svg)](https://crates.io/crates/tinyopt)
+[![docs.rs](https://img.shields.io/docsrs/tinyopt.svg)](https://docs.rs/tinyopt)
+[![Dependency Status](https://deps.rs/repo/github/julien-michot/tinyopt-rs/status.svg)](https://deps.rs/repo/github/julien-michot/tinyopt-rs)
+[![Crates.io Downloads](https://img.shields.io/crates/d/tinyopt.svg)](https://crates.io/crates/tinyopt)
 
+![Tinyopt Optimizer](data/tinyopt.jpeg)
+
+# Tinyopt (Rust)
 A lightweight, Rust native optimization library for unconstrained optimization and
 non-linear least squares, with **dense**, **sparse**, **block-tridiagonal** and
 **block-sparse** Hessians. It is the Rust counterpart of
