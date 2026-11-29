@@ -1,4 +1,4 @@
-# tinyopt
+# Tinyopt (rust version)
 
 A lightweight, Rust native optimization library for unconstrained optimization and
 non-linear least squares, with **dense**, **sparse**, **block-tridiagonal** and
@@ -54,10 +54,22 @@ Results obtained in Nov. 2026, on my old laptop so may change on your fancy smar
 
 ## Installation
 
+Add `tinyopt` to your `Cargo.toml` using `cargo add`:
+
+```bash
+cargo add tinyopt
+```
+Or add it manually to your `Cargo.toml`:
 ```toml
 [dependencies]
-tinyopt = "0.8"
+tinyopt = "0.8.1"
 ```
+Or in your `pixi.toml` (once it is merged to conda-forge):
+```toml
+[dependencies]
+tinyopt-rs = "0.8.1"
+```
+Note: in conda-forge, `tinyopt` will be the cpp/py/js version while `tinyopt-rs` will install the rust version (this repo).
 
 The default features are `nalgebra` and `autodiff`. Exactly one backend must be
 enabled; `nalgebra` and `faer` are mutually exclusive.
@@ -674,6 +686,12 @@ factorizes the eliminated bottom-right block of a Schur partition.
 
 ```shell
 cargo test --features suitesparse
+```
+
+## Testing
+Simply run
+```shell
+cargo test
 ```
 
 ## License
