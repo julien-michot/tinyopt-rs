@@ -1,6 +1,6 @@
 [workspace]
 name = "tinyopt"
-version = "0.8.1"
+version = "0.8.2"
 description = "A lightweight, Rust native optimization library"
 authors = ["Julien Michot"]
 channels = ["conda-forge"]
