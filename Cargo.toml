@@ -1,12 +1,12 @@
 [package]
 name = "tinyopt"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 rust-version = "1.89"
 description = "A lightweight, Rust native optimization library (dense, sparse and block-structured systems)"
 authors = ["Julien Michot"]
 license = "Apache-2.0"
-repository = "https://github.com/julienmichot/tinyopt-rs"
+repository = "https://github.com/julien-michot/tinyopt-rs"
 documentation = "https://docs.rs/tinyopt"
 readme = "README.md"
 keywords = ["optimization", "least-squares", "autodiff", "nonlinear"]

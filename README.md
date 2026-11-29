@@ -3,7 +3,7 @@
 A lightweight, Rust native optimization library for unconstrained optimization and
 non-linear least squares, with **dense**, **sparse**, **block-tridiagonal** and
 **block-sparse** Hessians. It is the Rust counterpart of
-[C++ tinyopt](https://github.com/julienmichot/tinyopt) (version parity **0.8.0**) and
+[C++ tinyopt](https://github.com/julien-michot/tinyopt) (version parity **0.8.0**) and
 follows the same *accumulation pattern*: you accumulate the gradient `Jᵀr` and the
 Hessian approximation `JᵀJ` directly into the linear system, without materializing
 residual or Jacobian buffers.
