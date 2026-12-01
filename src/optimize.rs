@@ -427,6 +427,92 @@ where
     optimize_residuals(x, f, &Options::default())
 }
 
+/// Optimize indexed residual factors using forward-mode autodiff.
+#[cfg(feature = "autodiff")]
+pub fn optimize_parallel_residuals<P, F>(
+    x: &mut P,
+    num_factors: usize,
+    f: &F,
+    options: &Options,
+) -> Summary
+where
+    P: Params<Scalar = f64>,
+    P::Dim: crate::diff::AdDim,
+    Matrix<f64, P::Dim>: HessianStorage<f64>,
+    F: crate::diff::ParallelResidualsFn<Scalar = f64> + ?Sized,
+{
+    assert!(num_factors > 0, "num_factors must be positive");
+    optimize(
+        x,
+        crate::diff::parallel_residuals_accumulation(f, num_factors),
+        options,
+    )
+}
+
+/// Optimize indexed residual factors with forward-mode AD and a sparse Hessian.
+#[cfg(feature = "autodiff")]
+pub fn optimize_parallel_sparse_residuals<P, F>(
+    x: &mut P,
+    num_factors: usize,
+    f: &F,
+    options: &Options,
+) -> Summary
+where
+    P: Params<Scalar = f64>,
+    P::Dim: crate::diff::AdDim,
+    F: crate::diff::ParallelResidualsFn<Scalar = f64> + ?Sized,
+{
+    assert!(num_factors > 0, "num_factors must be positive");
+    optimize_with_hessian::<P, SparseMatrix<f64>, _>(
+        x,
+        crate::diff::parallel_sparse_residuals_accumulation(f, num_factors),
+        options,
+    )
+}
+
+/// Optimize indexed scalar-cost factors using forward-mode autodiff.
+#[cfg(feature = "autodiff")]
+pub fn optimize_parallel_cost<P, F>(
+    x: &mut P,
+    num_factors: usize,
+    f: &F,
+    options: &Options,
+) -> Summary
+where
+    P: Params<Scalar = f64>,
+    P::Dim: crate::diff::AdDim,
+    Matrix<f64, P::Dim>: HessianStorage<f64>,
+    F: crate::diff::ParallelCostFn<Scalar = f64> + ?Sized,
+{
+    assert!(num_factors > 0, "num_factors must be positive");
+    optimize(
+        x,
+        crate::diff::parallel_cost_accumulation(f, num_factors),
+        options,
+    )
+}
+
+/// Optimize indexed scalar-cost factors with forward-mode AD and a sparse Hessian.
+#[cfg(feature = "autodiff")]
+pub fn optimize_parallel_sparse_cost<P, F>(
+    x: &mut P,
+    num_factors: usize,
+    f: &F,
+    options: &Options,
+) -> Summary
+where
+    P: Params<Scalar = f64>,
+    P::Dim: crate::diff::AdDim,
+    F: crate::diff::ParallelCostFn<Scalar = f64> + ?Sized,
+{
+    assert!(num_factors > 0, "num_factors must be positive");
+    optimize_with_hessian::<P, SparseMatrix<f64>, _>(
+        x,
+        crate::diff::parallel_sparse_cost_accumulation(f, num_factors),
+        options,
+    )
+}
+
 /// Optimize `x` in place with a compile-time block-sparse Hessian.
 ///
 /// Provide `Optimizer::init_with(prototype)` for an explicit block layout; the

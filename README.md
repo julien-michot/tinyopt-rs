@@ -674,6 +674,30 @@ block-sparse layouts, use `optimize_parallel_block_sparse::<BlockTypes, _, _>`.
 These APIs keep the same factor callback shape while selecting the Hessian
 accumulator type explicitly.
 
+With the `autodiff` feature, indexed residual or scalar-cost factors can provide
+only their value. Implement `ParallelResidualsFn` or `ParallelCostFn`, then use:
+
+```rust,ignore
+let summary = tinyopt::optimize_parallel_residuals(
+    &mut x,
+    factors.len(),
+    &factor,
+    &options,
+);
+
+let summary = tinyopt::optimize_parallel_cost(
+    &mut x,
+    factors.len(),
+    &factor,
+    &options,
+);
+```
+
+The sparse variants `optimize_parallel_sparse_residuals` and
+`optimize_parallel_sparse_cost` use the same factor traits with
+`SparseMatrix` Hessians. Parallel residual factors build `Jᵀr` and `JᵀJ`;
+scalar-cost factors accumulate AD gradients and the `g gᵀ` Hessian approximation.
+
 With `rayon`, sets of at least 16 factors use parallel evaluation when the
 active Rayon pool has multiple threads; smaller sets, single-thread pools, and
 builds without the feature use the serial path. Callbacks must be safe to invoke

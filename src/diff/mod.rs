@@ -16,10 +16,13 @@ pub mod num_diff;
 
 #[cfg(feature = "autodiff")]
 pub use autodiff::{
-    AdAccumulator, AdDim, CostAccumulator, CostAndGradient, CostFn, ResidualBlock,
+    AdAccumulator, AdDim, CostAccumulator, CostAndGradient, CostFn, ParallelCostAdAccumulator,
+    ParallelCostFn, ParallelResidualAdAccumulator, ParallelResidualsFn,
+    ParallelSparseCostAdAccumulator, ParallelSparseResidualAdAccumulator, ResidualBlock,
     ResidualsAndJacobian, ResidualsFn, RobustAdAccumulator, RobustLoss, RobustResidualsFn,
     ad_accumulation, calculate_jac, cost_accumulation, cost_and_gradient, eval,
-    residuals_and_jacobian, robust_accumulation,
+    parallel_cost_accumulation, parallel_residuals_accumulation, parallel_sparse_cost_accumulation,
+    parallel_sparse_residuals_accumulation, residuals_and_jacobian, robust_accumulation,
 };
 pub use gradient_check::{check_gradient, check_residuals_gradient, default_eps};
 pub use num_diff::{
