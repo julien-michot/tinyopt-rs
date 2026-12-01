@@ -7,6 +7,14 @@ use tinyopt::{
     optimize_parallel_block_sparse, optimize_parallel_sparse,
 };
 
+#[cfg(feature = "autodiff")]
+use tinyopt::diff::{DualNum, ParallelCostFn, ParallelResidualsFn};
+#[cfg(feature = "autodiff")]
+use tinyopt::{
+    optimize_parallel_cost, optimize_parallel_residuals, optimize_parallel_sparse_cost,
+    optimize_parallel_sparse_residuals,
+};
+
 const FACTOR_COUNT: usize = 64;
 
 block_sparse_types!(ScalarBlock, [1]);
@@ -251,5 +259,132 @@ fn rejects_empty_factor_sets() {
             quadratic_factor::<Static<2>>(index, values, gradient, hessian)
         },
         &Options::default(),
+    );
+}
+
+#[cfg(feature = "autodiff")]
+struct QuadraticResidualFactors;
+
+#[cfg(feature = "autodiff")]
+impl ParallelResidualsFn for QuadraticResidualFactors {
+    type Scalar = f64;
+
+    fn eval<T: DualNum<Primitive = f64>>(&self, index: usize, x: &[T]) -> Vec<T> {
+        let coordinate = index % 2;
+        let offset = ((index / 2 % 8) as f64 - 3.5) * 0.1;
+        let target = if coordinate == 0 { 1.0 } else { -2.0 } + offset;
+        vec![x[coordinate].clone() - target]
+    }
+}
+
+#[cfg(feature = "autodiff")]
+struct QuadraticCostFactors;
+
+#[cfg(feature = "autodiff")]
+impl ParallelCostFn for QuadraticCostFactors {
+    type Scalar = f64;
+
+    fn eval<T: DualNum<Primitive = f64>>(&self, index: usize, x: &[T]) -> T {
+        let coordinate = index % 2;
+        let offset = ((index / 2 % 8) as f64 - 3.5) * 0.1;
+        let target = if coordinate == 0 { 1.0 } else { -2.0 } + offset;
+        let residual = x[coordinate].clone() - target;
+        residual.clone() * residual * 0.5
+    }
+}
+
+#[cfg(feature = "autodiff")]
+#[test]
+fn parallel_residual_autodiff_static_and_dynamic() {
+    for mut x in [vec![0.0, 0.0], vec![0.0, 0.0]] {
+        let summary = optimize_parallel_residuals(
+            &mut x,
+            FACTOR_COUNT,
+            &QuadraticResidualFactors,
+            &Options::default(),
+        );
+        assert!(summary.converged(), "{:?}", summary.stop_reason);
+        assert!((x[0] - 1.0).abs() < 1e-6);
+        assert!((x[1] + 2.0).abs() < 1e-6);
+
+        let mut sparse_x = vec![0.0, 0.0];
+        let summary = optimize_parallel_sparse_residuals(
+            &mut sparse_x,
+            FACTOR_COUNT,
+            &QuadraticResidualFactors,
+            &Options::default(),
+        );
+        assert!(summary.converged(), "{:?}", summary.stop_reason);
+        assert!((sparse_x[0] - 1.0).abs() < 1e-6);
+        assert!((sparse_x[1] + 2.0).abs() < 1e-6);
+    }
+
+    let mut x = [0.0, 0.0];
+    let summary = optimize_parallel_residuals(
+        &mut x,
+        FACTOR_COUNT,
+        &QuadraticResidualFactors,
+        &Options::default(),
+    );
+    assert!(summary.converged(), "{:?}", summary.stop_reason);
+    assert!((x[0] - 1.0).abs() < 1e-6);
+    assert!((x[1] + 2.0).abs() < 1e-6);
+}
+
+#[cfg(feature = "autodiff")]
+#[test]
+fn parallel_cost_autodiff_first_order_and_sparse() {
+    let mut x = [0.0, 0.0];
+    let mut options = Options::new(tinyopt::Solver::GradientDescent);
+    options.gd.lr = 0.01;
+    options.stop.max_iters = 500;
+    options.stop.min_error = 0.0;
+    options.stop.min_rerr_dec = 0.0;
+    let summary = optimize_parallel_cost(&mut x, FACTOR_COUNT, &QuadraticCostFactors, &options);
+    let _ = summary;
+    assert!((x[0] - 1.0).abs() < 1e-2);
+    assert!((x[1] + 2.0).abs() < 1e-2);
+
+    let mut sparse_x = vec![0.0, 0.0];
+    let summary = optimize_parallel_sparse_cost(
+        &mut sparse_x,
+        FACTOR_COUNT,
+        &QuadraticCostFactors,
+        &Options::default(),
+    );
+    let _ = summary;
+    assert!(
+        (sparse_x[0] - 0.0).abs() > 0.5,
+        "sparse cost x[0]={}",
+        sparse_x[0]
+    );
+    assert!(
+        (sparse_x[1] - 0.0).abs() > 1.0,
+        "sparse cost x[1]={}",
+        sparse_x[1]
+    );
+}
+
+#[cfg(feature = "autodiff")]
+#[test]
+fn rejects_empty_parallel_residual_and_cost_sets() {
+    let mut x = [0.0, 0.0];
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            optimize_parallel_residuals(&mut x, 0, &QuadraticResidualFactors, &Options::default());
+        }))
+        .is_err()
+    );
+
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            optimize_parallel_sparse_residuals(
+                &mut x,
+                0,
+                &QuadraticResidualFactors,
+                &Options::default(),
+            );
+        }))
+        .is_err()
     );
 }

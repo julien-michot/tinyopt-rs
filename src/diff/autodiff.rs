@@ -34,6 +34,7 @@ use crate::cost::Cost;
 use crate::hessian::HessianStorage;
 use crate::optimizers::AccumulationFn;
 use crate::real::Real;
+use crate::sparse::SparseMatrix;
 
 /// Scalar cost function, generic over the arithmetic scalar.
 pub trait CostFn {
@@ -44,6 +45,15 @@ pub trait CostFn {
     fn eval<T: DualNum<Primitive = Self::Scalar>>(&self, x: &[T]) -> T;
 }
 
+/// Scalar cost function with independent factor indices.
+pub trait ParallelCostFn {
+    /// Base scalar type.
+    type Scalar: Real;
+
+    /// Evaluate one cost factor at `x`.
+    fn eval<T: DualNum<Primitive = Self::Scalar>>(&self, index: usize, x: &[T]) -> T;
+}
+
 /// Residual-vector function, generic over the arithmetic scalar.
 pub trait ResidualsFn {
     /// Base scalar type.
@@ -51,6 +61,15 @@ pub trait ResidualsFn {
 
     /// Evaluate the residual vector at `x`.
     fn eval<T: DualNum<Primitive = Self::Scalar>>(&self, x: &[T]) -> Vec<T>;
+}
+
+/// Residual-vector function with independent factor indices.
+pub trait ParallelResidualsFn {
+    /// Base scalar type.
+    type Scalar: Real;
+
+    /// Evaluate one residual factor at `x`.
+    fn eval<T: DualNum<Primitive = Self::Scalar>>(&self, index: usize, x: &[T]) -> Vec<T>;
 }
 
 /// Residuals and row-major Jacobian produced by autodiff evaluation.
@@ -267,6 +286,265 @@ where
         }
 
         Cost::with_num_residuals(cost, m as i32)
+    }
+}
+
+/// Dense accumulation function for independently indexed residual factors.
+#[derive(Clone, Debug)]
+pub struct ParallelResidualAdAccumulator<'a, F: ?Sized> {
+    f: &'a F,
+    num_factors: usize,
+}
+
+/// Wrap indexed residual factors into an accumulation function.
+pub fn parallel_residuals_accumulation<F>(
+    f: &F,
+    num_factors: usize,
+) -> ParallelResidualAdAccumulator<'_, F>
+where
+    F: ParallelResidualsFn<Scalar = f64> + ?Sized,
+{
+    ParallelResidualAdAccumulator { f, num_factors }
+}
+
+impl<F, D> AccumulationFn<f64, D> for ParallelResidualAdAccumulator<'_, F>
+where
+    F: ParallelResidualsFn<Scalar = f64> + ?Sized,
+    D: AdDim,
+    Matrix<f64, D>: HessianStorage<f64>,
+{
+    fn eval(
+        &self,
+        x: &[f64],
+        grad: Option<&mut Vector<f64, D>>,
+        h: Option<&mut Matrix<f64, D>>,
+    ) -> Cost {
+        let mut grad = grad;
+        let mut h = h;
+        if let Some(g) = grad.as_mut() {
+            DenseVector::set_zero(*g);
+        }
+        if let Some(hm) = h.as_mut() {
+            DenseMatrix::set_zero(*hm);
+        }
+
+        let mut cost = 0.0;
+        let mut num_residuals = 0;
+        for index in 0..self.num_factors {
+            let jets = D::seed(x);
+            let out = self.f.eval(index, jets.as_ref());
+            num_residuals += out.len();
+            for residual in &out {
+                let value = D::value(residual);
+                cost += value * value;
+                if let Some(jac) = D::derivative(residual) {
+                    if let Some(g) = grad.as_mut() {
+                        for (i, d) in jac.iter().enumerate() {
+                            g.set_at(i, g.at(i) + d * value);
+                        }
+                    }
+                    if let Some(hm) = h.as_mut() {
+                        DenseMatrix::add_outer_product_self(*hm, 1.0, jac);
+                    }
+                }
+            }
+        }
+
+        Cost::with_num_residuals(cost, num_residuals as i32)
+    }
+}
+
+/// Sparse accumulation function for independently indexed residual factors.
+#[derive(Clone, Debug)]
+pub struct ParallelSparseResidualAdAccumulator<'a, F: ?Sized> {
+    f: &'a F,
+    num_factors: usize,
+}
+
+/// Wrap indexed residual factors into a sparse accumulation function.
+pub fn parallel_sparse_residuals_accumulation<F>(
+    f: &F,
+    num_factors: usize,
+) -> ParallelSparseResidualAdAccumulator<'_, F>
+where
+    F: ParallelResidualsFn<Scalar = f64> + ?Sized,
+{
+    ParallelSparseResidualAdAccumulator { f, num_factors }
+}
+
+impl<F, D> AccumulationFn<f64, D, SparseMatrix<f64>> for ParallelSparseResidualAdAccumulator<'_, F>
+where
+    F: ParallelResidualsFn<Scalar = f64> + ?Sized,
+    D: AdDim,
+{
+    fn eval(
+        &self,
+        x: &[f64],
+        grad: Option<&mut Vector<f64, D>>,
+        h: Option<&mut SparseMatrix<f64>>,
+    ) -> Cost {
+        let mut grad = grad;
+        let mut h = h;
+        if let Some(g) = grad.as_mut() {
+            DenseVector::set_zero(*g);
+        }
+        if let Some(hm) = h.as_mut() {
+            hm.set_zero();
+        }
+
+        let mut cost = 0.0;
+        let mut num_residuals = 0;
+        for index in 0..self.num_factors {
+            let jets = D::seed(x);
+            let out = self.f.eval(index, jets.as_ref());
+            num_residuals += out.len();
+            for residual in &out {
+                let value = D::value(residual);
+                cost += value * value;
+                if let Some(jac) = D::derivative(residual) {
+                    if let Some(g) = grad.as_mut() {
+                        for (i, d) in jac.iter().enumerate() {
+                            g.set_at(i, g.at(i) + d * value);
+                        }
+                    }
+                    if let Some(hm) = h.as_mut() {
+                        for row in 0..jac.len() {
+                            for col in 0..=row {
+                                let value = jac[row] * jac[col];
+                                if value != 0.0 {
+                                    *hm.coeff_ref(col, row) += value;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Cost::with_num_residuals(cost, num_residuals as i32)
+    }
+}
+
+/// Dense accumulation function for independently indexed scalar-cost factors.
+#[derive(Clone, Debug)]
+pub struct ParallelCostAdAccumulator<'a, F: ?Sized> {
+    f: &'a F,
+    num_factors: usize,
+}
+
+/// Wrap indexed scalar cost factors into an accumulation function.
+pub fn parallel_cost_accumulation<F>(f: &F, num_factors: usize) -> ParallelCostAdAccumulator<'_, F>
+where
+    F: ParallelCostFn<Scalar = f64> + ?Sized,
+{
+    ParallelCostAdAccumulator { f, num_factors }
+}
+
+impl<F, D> AccumulationFn<f64, D> for ParallelCostAdAccumulator<'_, F>
+where
+    F: ParallelCostFn<Scalar = f64> + ?Sized,
+    D: AdDim,
+    Matrix<f64, D>: HessianStorage<f64>,
+{
+    fn eval(
+        &self,
+        x: &[f64],
+        grad: Option<&mut Vector<f64, D>>,
+        h: Option<&mut Matrix<f64, D>>,
+    ) -> Cost {
+        let mut grad = grad;
+        let mut h = h;
+        if let Some(g) = grad.as_mut() {
+            DenseVector::set_zero(*g);
+        }
+        if let Some(hm) = h.as_mut() {
+            DenseMatrix::set_zero(*hm);
+        }
+
+        let mut cost = 0.0;
+        for index in 0..self.num_factors {
+            let jets = D::seed(x);
+            let out = self.f.eval(index, jets.as_ref());
+            cost += D::value(&out);
+            if let Some(jac) = D::derivative(&out) {
+                if let Some(g) = grad.as_mut() {
+                    for (i, d) in jac.iter().enumerate() {
+                        g.set_at(i, g.at(i) + *d);
+                    }
+                }
+                if let Some(hm) = h.as_mut() {
+                    DenseMatrix::add_outer_product_self(*hm, 1.0, jac);
+                }
+            }
+        }
+
+        Cost::new(cost)
+    }
+}
+
+/// Sparse accumulation function for independently indexed scalar-cost factors.
+#[derive(Clone, Debug)]
+pub struct ParallelSparseCostAdAccumulator<'a, F: ?Sized> {
+    f: &'a F,
+    num_factors: usize,
+}
+
+/// Wrap indexed scalar cost factors into a sparse accumulation function.
+pub fn parallel_sparse_cost_accumulation<F>(
+    f: &F,
+    num_factors: usize,
+) -> ParallelSparseCostAdAccumulator<'_, F>
+where
+    F: ParallelCostFn<Scalar = f64> + ?Sized,
+{
+    ParallelSparseCostAdAccumulator { f, num_factors }
+}
+
+impl<F, D> AccumulationFn<f64, D, SparseMatrix<f64>> for ParallelSparseCostAdAccumulator<'_, F>
+where
+    F: ParallelCostFn<Scalar = f64> + ?Sized,
+    D: AdDim,
+{
+    fn eval(
+        &self,
+        x: &[f64],
+        grad: Option<&mut Vector<f64, D>>,
+        h: Option<&mut SparseMatrix<f64>>,
+    ) -> Cost {
+        let mut grad = grad;
+        let mut h = h;
+        if let Some(g) = grad.as_mut() {
+            DenseVector::set_zero(*g);
+        }
+        if let Some(hm) = h.as_mut() {
+            hm.set_zero();
+        }
+
+        let mut cost = 0.0;
+        for index in 0..self.num_factors {
+            let jets = D::seed(x);
+            let out = self.f.eval(index, jets.as_ref());
+            cost += D::value(&out);
+            if let Some(jac) = D::derivative(&out) {
+                if let Some(g) = grad.as_mut() {
+                    for (i, d) in jac.iter().enumerate() {
+                        g.set_at(i, g.at(i) + *d);
+                    }
+                }
+                if let Some(hm) = h.as_mut() {
+                    for row in 0..jac.len() {
+                        for col in 0..=row {
+                            let value = jac[row] * jac[col];
+                            if value != 0.0 {
+                                *hm.coeff_ref(col, row) += value;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Cost::new(cost)
     }
 }
 

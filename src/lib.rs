@@ -54,7 +54,11 @@ pub use optimize::{
     optimize2, optimize2_default, optimize3, optimize3_default,
 };
 #[cfg(feature = "autodiff")]
-pub use optimize::{optimize_cost, optimize_residuals, optimize_residuals_default};
+pub use optimize::{
+    optimize_cost, optimize_parallel_cost, optimize_parallel_residuals,
+    optimize_parallel_sparse_cost, optimize_parallel_sparse_residuals, optimize_residuals,
+    optimize_residuals_default,
+};
 pub use optimizers::AccumulationFn;
 pub use options::{LineSearchMethod, Options, Ordering, Solver};
 pub use params::{Bounds, Params, ParamsWrapper};
