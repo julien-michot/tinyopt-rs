@@ -719,11 +719,19 @@ factorizes the eliminated bottom-right block of a Schur partition.
 cargo test --features suitesparse
 ```
 
-## Testing
-Simply run
+## Development
+
+The project uses [Pixi](https://pixi.sh/) for repeatable development commands:
+
 ```shell
-cargo test
+pixi run ci          # format, clippy, and nalgebra/faer test suites
+pixi run test        # run the default test suite
+pixi run fmt         # check Rust formatting
+pixi run doc         # build the API documentation
+pixi run bench-quick # run the short cross-library benchmark suite
 ```
+
+Use `pixi task list` to see all available tasks.
 
 ## License
 
