@@ -5,9 +5,13 @@
 //! Mirrors tests/cpp/block_sparse_dynamic.cpp.
 
 use approx::assert_relative_eq;
-use tinyopt::backend::{DenseMatrix, DenseVector, Dynamic, Vector};
+use tinyopt::backend::{
+    DenseMatrix, DenseVector, Dynamic, LinearSolverMethod, Matrix, Vector, zeros_vector,
+};
 use tinyopt::block_sparse::BlockSparseMatX;
+use tinyopt::hessian::HessianStorage;
 use tinyopt::optimizers::lm;
+use tinyopt::options::{LinearSolverOptions, PcgPreconditioner};
 use tinyopt::{Cost, Options, Params};
 
 type Vx = Vector<f64, Dynamic>;
@@ -128,6 +132,37 @@ fn dynamic_block_sparse_covariance() {
             assert!(m.get(0, 0) > 0.0);
         }
         other => panic!("expected a block-sparse covariance, got {other:?}"),
+    }
+}
+
+#[test]
+fn block_jacobi_pcg_uses_dynamic_block_layout() {
+    let mut h = BlockSparseMatX::<f64>::new(&[2, 3], &[1, 1]);
+    h.set_block(0, 0, &[2.0, 0.0, 0.0, 2.0]);
+    h.set_block(1, 1, &[3.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 3.0]);
+    h.set_block(0, 1, &[0.1; 6]);
+    let rhs = [1.0, -2.0, 3.0, 0.5, 2.0];
+    let dense: Matrix<f64, Dynamic> = h.to_dense();
+    let mut dense_rhs = zeros_vector::<f64, Dynamic>(rhs.len());
+    for (index, value) in rhs.iter().enumerate() {
+        dense_rhs.set_at(index, *value);
+    }
+    let expected =
+        tinyopt::backend::solve::<f64, Dynamic>(LinearSolverMethod::Ldlt, &dense, &dense_rhs)
+            .expect("dense solve");
+    let options = LinearSolverOptions {
+        method: LinearSolverMethod::Pcg,
+        pcg_preconditioner: PcgPreconditioner::BlockJacobi,
+        pcg_tolerance: 1e-12,
+        ..Default::default()
+    };
+    for num_reduced in [0, 2] {
+        let actual = h
+            .solve(&options, &rhs, num_reduced)
+            .expect("block-Jacobi PCG solve");
+        for (index, value) in actual.iter().enumerate() {
+            assert_relative_eq!(*value, expected.at(index), epsilon = 1e-9);
+        }
     }
 }
 

@@ -208,8 +208,12 @@ pub enum LinearSolverMethod {
     Svd,
     /// CHOLMOD sparse solver (mapped to the built-in sparse LDLT here).
     SuiteSparse,
-    /// Incomplete Cholesky preconditioner (mapped to the built-in sparse LDLT).
+    /// Legacy IC(0)-preconditioned conjugate gradients.
     IncompleteCholesky,
+    /// Sparse preconditioned CG with `LinearSolverOptions::pcg_preconditioner`.
+    ///
+    /// Dense Hessian storage does not support this method.
+    Pcg,
 }
 
 /// Backend vector type for scalar `S` and dimension `D`.
@@ -255,6 +259,7 @@ pub fn solve<S: Real, D: Dim>(
         LinearSolverMethod::SuiteSparse | LinearSolverMethod::IncompleteCholesky => {
             D::solve_ldlt(a, b)
         }
+        LinearSolverMethod::Pcg => None,
     }
 }
 

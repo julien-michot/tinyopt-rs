@@ -60,7 +60,7 @@ pub use optimize::{
     optimize_residuals_default,
 };
 pub use optimizers::AccumulationFn;
-pub use options::{LineSearchMethod, Options, Ordering, Solver};
+pub use options::{LineSearchMethod, Options, Ordering, PcgPreconditioner, Solver};
 pub use params::{Bounds, Params, ParamsWrapper};
 pub use params_pack::{PackValues, ParamsPack};
 #[cfg(feature = "rayon")]

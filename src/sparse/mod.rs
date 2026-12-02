@@ -4,6 +4,7 @@
 //! Sparse matrices and solvers (dense-block/sparse parity with the C++ library).
 
 mod amd;
+mod block_jacobi;
 mod ic;
 mod ldlt;
 mod matrix;

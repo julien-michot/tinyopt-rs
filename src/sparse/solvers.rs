@@ -4,8 +4,9 @@
 //! Scalar sparse linear solvers, including the column-streamed Schur path.
 
 use crate::backend::{DenseMatrix, DenseVector, Dynamic, LinearSolverMethod, solve, zeros_vector};
-use crate::options::LinearSolverOptions;
+use crate::options::{LinearSolverOptions, PcgPreconditioner};
 use crate::real::Real;
+use crate::sparse::block_jacobi::BlockJacobi;
 use crate::sparse::ic::{IncompleteCholesky, symmetric_mul_vec_into};
 use crate::sparse::ldlt::SimplicialLdl;
 use crate::sparse::matrix::SparseMatrix;
@@ -37,8 +38,10 @@ pub struct SparseLinearSolvers<S> {
     /// Whether the lower triangle is complete, so values can be refreshed
     /// without rebuilding the pattern.
     refresh_ok: bool,
-    /// IC(0) preconditioner for `LinearSolverMethod::IncompleteCholesky`.
+    /// Incomplete-Cholesky preconditioner for PCG.
     ic: IncompleteCholesky<S>,
+    block_jacobi: BlockJacobi<S>,
+    pcg_block_sizes: Vec<usize>,
     pcg_r: Vec<S>,
     pcg_z: Vec<S>,
     pcg_p: Vec<S>,
@@ -64,12 +67,25 @@ impl<S: Real> Default for SparseLinearSolvers<S> {
 #[derive(Clone, Debug)]
 pub struct SparseSolverCache<S> {
     solver: SparseLinearSolvers<S>,
-    pattern: Option<(
-        Vec<usize>,
-        Vec<usize>,
-        usize,
-        crate::backend::LinearSolverMethod,
-    )>,
+    pattern: Option<SparsePattern>,
+}
+
+#[derive(Clone, Debug)]
+struct SparsePattern {
+    col_ptrs: Vec<usize>,
+    row_indices: Vec<usize>,
+    reduced: usize,
+    options: LinearSolverOptions,
+    block_sizes: Option<Vec<usize>>,
+    block_type_sizes: Option<Vec<usize>>,
+    block_counts: Option<Vec<usize>>,
+}
+
+#[derive(Clone, Copy)]
+struct BlockLayout<'a> {
+    sizes: Option<&'a [usize]>,
+    type_sizes: Option<&'a [usize]>,
+    counts: Option<&'a [usize]>,
 }
 
 impl<S: Real> Default for SparseSolverCache<S> {
@@ -91,28 +107,146 @@ impl<S: Real> SparseSolverCache<S> {
         num_reduced: usize,
         out: &mut [S],
     ) -> bool {
+        self.solve_into_with_layout(
+            h,
+            options,
+            rhs,
+            num_reduced,
+            BlockLayout {
+                sizes: None,
+                type_sizes: None,
+                counts: None,
+            },
+            out,
+        )
+    }
+
+    /// Solve with block sizes supplied by a block-sparse Hessian.
+    pub fn solve_into_with_block_sizes(
+        &mut self,
+        h: &SparseMatrix<S>,
+        options: &LinearSolverOptions,
+        rhs: &[S],
+        num_reduced: usize,
+        block_sizes: Option<&[usize]>,
+        out: &mut [S],
+    ) -> bool {
+        self.solve_into_with_layout(
+            h,
+            options,
+            rhs,
+            num_reduced,
+            BlockLayout {
+                sizes: block_sizes,
+                type_sizes: None,
+                counts: None,
+            },
+            out,
+        )
+    }
+
+    /// Solve using the block-type sizes and counts of a block-sparse Hessian.
+    pub fn solve_into_with_block_layout(
+        &mut self,
+        h: &SparseMatrix<S>,
+        options: &LinearSolverOptions,
+        rhs: &[S],
+        num_reduced: usize,
+        block_layout: (&[usize], &[usize]),
+        out: &mut [S],
+    ) -> bool {
+        self.solve_into_with_layout(
+            h,
+            options,
+            rhs,
+            num_reduced,
+            BlockLayout {
+                sizes: None,
+                type_sizes: Some(block_layout.0),
+                counts: Some(block_layout.1),
+            },
+            out,
+        )
+    }
+
+    fn solve_into_with_layout(
+        &mut self,
+        h: &SparseMatrix<S>,
+        options: &LinearSolverOptions,
+        rhs: &[S],
+        num_reduced: usize,
+        block_layout: BlockLayout<'_>,
+        out: &mut [S],
+    ) -> bool {
+        let BlockLayout {
+            sizes: block_sizes,
+            type_sizes: block_type_sizes,
+            counts: block_counts,
+        } = block_layout;
         let reusable = options.reuse_symbolic
-            && match &self.pattern {
-                Some((col_ptrs, row_indices, reduced, method)) => {
-                    *reduced == num_reduced
-                        && *method == options.method
-                        && col_ptrs.as_slice() == h.col_ptrs()
-                        && row_indices.as_slice() == h.row_indices()
-                }
-                None => false,
-            };
+            && self.pattern.as_ref().is_some_and(|pattern| {
+                pattern.reduced == num_reduced
+                    && pattern.options == *options
+                    && pattern.block_sizes.as_deref() == block_sizes
+                    && pattern.block_type_sizes.as_deref() == block_type_sizes
+                    && pattern.block_counts.as_deref() == block_counts
+                    && pattern.col_ptrs.as_slice() == h.col_ptrs()
+                    && pattern.row_indices.as_slice() == h.row_indices()
+            });
         if !reusable {
             self.solver = SparseLinearSolvers::new(options.clone());
-            if !self.solver.analyze(h, num_reduced) {
+            let expanded_block_sizes =
+                if let (Some(sizes), Some(counts)) = (block_type_sizes, block_counts) {
+                    if sizes.len() != counts.len() || sizes.contains(&0) {
+                        self.pattern = None;
+                        return false;
+                    }
+                    let Some(total_size) = sizes
+                        .iter()
+                        .zip(counts)
+                        .try_fold(0usize, |sum, (&size, &count)| {
+                            size.checked_mul(count)?.checked_add(sum)
+                        })
+                    else {
+                        self.pattern = None;
+                        return false;
+                    };
+                    if total_size != h.nrows() {
+                        self.pattern = None;
+                        return false;
+                    }
+                    let Some(num_blocks) = counts
+                        .iter()
+                        .try_fold(0usize, |sum, &count| sum.checked_add(count))
+                    else {
+                        self.pattern = None;
+                        return false;
+                    };
+                    let mut expanded = Vec::with_capacity(num_blocks);
+                    for (&size, &count) in sizes.iter().zip(counts) {
+                        expanded.extend(core::iter::repeat_n(size, count));
+                    }
+                    Some(expanded)
+                } else {
+                    block_sizes.map(<[usize]>::to_vec)
+                };
+            let analyzed = match expanded_block_sizes.as_deref() {
+                Some(sizes) => self.solver.analyze_with_block_sizes(h, num_reduced, sizes),
+                None => self.solver.analyze(h, num_reduced),
+            };
+            if !analyzed {
                 self.pattern = None;
                 return false;
             }
-            self.pattern = Some((
-                h.col_ptrs().to_vec(),
-                h.row_indices().to_vec(),
-                num_reduced,
-                options.method,
-            ));
+            self.pattern = Some(SparsePattern {
+                col_ptrs: h.col_ptrs().to_vec(),
+                row_indices: h.row_indices().to_vec(),
+                reduced: num_reduced,
+                options: options.clone(),
+                block_sizes: block_sizes.map(<[usize]>::to_vec),
+                block_type_sizes: block_type_sizes.map(<[usize]>::to_vec),
+                block_counts: block_counts.map(<[usize]>::to_vec),
+            });
         }
         if !self.solver.compute(h) {
             return false;
@@ -136,6 +270,8 @@ impl<S: Real> SparseLinearSolvers<S> {
             eliminated: SparseMatrix::new(0, 0),
             refresh_ok: false,
             ic: IncompleteCholesky::new(),
+            block_jacobi: BlockJacobi::default(),
+            pcg_block_sizes: Vec::new(),
             pcg_r: Vec::new(),
             pcg_z: Vec::new(),
             pcg_p: Vec::new(),
@@ -149,9 +285,20 @@ impl<S: Real> SparseLinearSolvers<S> {
         }
     }
 
-    /// Whether the method is the IC(0) preconditioned CG solver.
-    fn uses_ic(&self) -> bool {
-        matches!(self.options.method, LinearSolverMethod::IncompleteCholesky)
+    /// Whether the selected method uses preconditioned conjugate gradients.
+    fn uses_pcg(&self) -> bool {
+        matches!(
+            self.options.method,
+            LinearSolverMethod::IncompleteCholesky | LinearSolverMethod::Pcg
+        )
+    }
+
+    fn pcg_preconditioner(&self) -> PcgPreconditioner {
+        if self.options.method == LinearSolverMethod::IncompleteCholesky {
+            PcgPreconditioner::IncompleteCholesky { fill_level: 0 }
+        } else {
+            self.options.pcg_preconditioner.clone()
+        }
     }
 
     /// Whether the configured method factorizes the dense conversion instead
@@ -172,7 +319,7 @@ impl<S: Real> SparseLinearSolvers<S> {
 
     /// Solve the eliminated block into `out`, reusing the caller's buffer.
     fn solve_eliminated_into(&mut self, rhs: &[S], out: &mut [S]) -> bool {
-        if self.uses_ic() {
+        if self.uses_pcg() {
             let termination = self.solve_pcg(rhs, out);
             self.last_pcg_termination = Some(termination);
             return termination == PcgTermination::Converged;
@@ -187,10 +334,10 @@ impl<S: Real> SparseLinearSolvers<S> {
         self.ldlt.solve_into(rhs, out)
     }
 
-    /// Preconditioned conjugate gradient with the IC(0) factor.
+    /// Preconditioned conjugate gradient with the configured preconditioner.
     fn solve_pcg(&mut self, rhs: &[S], out: &mut [S]) -> PcgTermination {
         let n = rhs.len();
-        if !self.ic.is_computed() || self.ic.dims() != n || out.len() != n {
+        if out.len() != n {
             return PcgTermination::Breakdown;
         }
         out.fill(S::zero());
@@ -198,7 +345,12 @@ impl<S: Real> SparseLinearSolvers<S> {
         if rhs_norm2 == S::zero() {
             return PcgTermination::Converged;
         }
-        let tolerance = S::from_f64(self.options.pcg_tolerance).expect("tolerance fits");
+        if !self.options.pcg_tolerance.is_finite() || self.options.pcg_tolerance < 0.0 {
+            return PcgTermination::Breakdown;
+        }
+        let Some(tolerance) = S::from_f64(self.options.pcg_tolerance) else {
+            return PcgTermination::Breakdown;
+        };
         let stop = tolerance * tolerance * rhs_norm2;
         let max_iters = self.options.pcg_max_iters as usize;
 
@@ -207,7 +359,16 @@ impl<S: Real> SparseLinearSolvers<S> {
         self.pcg_z.resize(n, S::zero());
         self.pcg_p.resize(n, S::zero());
         self.pcg_ap.resize(n, S::zero());
-        self.ic.apply(&self.pcg_r, &mut self.pcg_z);
+        let preconditioner = self.pcg_preconditioner();
+        if !Self::apply_pcg_preconditioner(
+            &preconditioner,
+            &self.ic,
+            &self.block_jacobi,
+            &self.pcg_r,
+            &mut self.pcg_z,
+        ) {
+            return PcgTermination::Breakdown;
+        }
         self.pcg_p.copy_from_slice(&self.pcg_z);
         let mut rz = dot(&self.pcg_r, &self.pcg_z);
 
@@ -227,7 +388,15 @@ impl<S: Real> SparseLinearSolvers<S> {
             if dot(&self.pcg_r, &self.pcg_r) <= stop {
                 return PcgTermination::Converged;
             }
-            self.ic.apply(&self.pcg_r, &mut self.pcg_z);
+            if !Self::apply_pcg_preconditioner(
+                &preconditioner,
+                &self.ic,
+                &self.block_jacobi,
+                &self.pcg_r,
+                &mut self.pcg_z,
+            ) {
+                return PcgTermination::Breakdown;
+            }
             let rz_new = dot(&self.pcg_r, &self.pcg_z);
             if rz_new <= S::zero() || !rz_new.is_finite() {
                 return PcgTermination::Breakdown;
@@ -239,6 +408,23 @@ impl<S: Real> SparseLinearSolvers<S> {
             rz = rz_new;
         }
         PcgTermination::IterationLimit
+    }
+
+    fn apply_pcg_preconditioner(
+        preconditioner: &PcgPreconditioner,
+        ic: &IncompleteCholesky<S>,
+        block_jacobi: &BlockJacobi<S>,
+        rhs: &[S],
+        out: &mut [S],
+    ) -> bool {
+        match preconditioner {
+            PcgPreconditioner::BlockJacobi => block_jacobi.apply(rhs, out),
+            _ if ic.is_computed() && ic.dims() == rhs.len() => {
+                ic.apply(rhs, out);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Termination reason from the most recent solve, if it used PCG.
@@ -259,14 +445,67 @@ impl<S: Real> SparseLinearSolvers<S> {
 
     /// Analyze the sparsity pattern of `h` with `num_reduced` head parameters.
     pub fn analyze(&mut self, h: &SparseMatrix<S>, num_reduced: usize) -> bool {
+        self.analyze_with_optional_block_sizes(h, num_reduced, None)
+    }
+
+    /// Analyze the sparsity pattern, using the given scalar block sizes for
+    /// block-Jacobi preconditioning.
+    pub fn analyze_with_block_sizes(
+        &mut self,
+        h: &SparseMatrix<S>,
+        num_reduced: usize,
+        block_sizes: &[usize],
+    ) -> bool {
+        self.analyze_with_optional_block_sizes(h, num_reduced, Some(block_sizes))
+    }
+
+    fn analyze_with_optional_block_sizes(
+        &mut self,
+        h: &SparseMatrix<S>,
+        num_reduced: usize,
+        block_sizes: Option<&[usize]>,
+    ) -> bool {
+        self.analyzed = false;
+        self.computed = false;
+        self.num_reduced = usize::MAX;
+        self.pcg_block_sizes.clear();
         if h.nrows() != h.ncols() || h.nrows() == 0 || num_reduced >= h.nrows() {
-            self.num_reduced = usize::MAX;
-            self.analyzed = false;
+            return false;
+        }
+        if let Some(sizes) = block_sizes {
+            let Some(total) = sizes
+                .iter()
+                .try_fold(0usize, |sum, &size| sum.checked_add(size))
+            else {
+                return false;
+            };
+            if sizes.is_empty() || sizes.contains(&0) || total != h.nrows() {
+                return false;
+            }
+            let mut offset = 0;
+            let mut split = None;
+            for (index, &size) in sizes.iter().enumerate() {
+                if offset == num_reduced {
+                    split = Some(index);
+                    break;
+                }
+                offset += size;
+            }
+            if split.is_none() && offset == num_reduced {
+                split = Some(sizes.len());
+            }
+            let Some(split) = split else {
+                return false;
+            };
+            self.pcg_block_sizes.extend_from_slice(&sizes[split..]);
+        }
+        if self.uses_pcg()
+            && matches!(self.pcg_preconditioner(), PcgPreconditioner::BlockJacobi)
+            && self.pcg_block_sizes.is_empty()
+        {
             return false;
         }
         if num_reduced > 0 && !self.options.allow_schur {
-            self.num_reduced = usize::MAX;
-            self.analyzed = false;
             return false;
         }
         self.num_reduced = num_reduced;
@@ -300,7 +539,7 @@ impl<S: Real> SparseLinearSolvers<S> {
             .map(|j| h.column(j).filter(|&(i, _)| i >= j).count())
             .sum();
         self.refresh_ok = lower_count == self.eliminated.values().len();
-        self.analyzed = if self.uses_ic() {
+        self.analyzed = if self.uses_pcg() {
             true
         } else {
             self.ldlt
@@ -351,15 +590,22 @@ impl<S: Real> SparseLinearSolvers<S> {
                 .refresh_lower_block_from(h, self.num_reduced);
         if !reused {
             self.eliminated = self.eliminated_block(h, self.num_reduced).to_lower();
-            self.analyzed = if self.uses_ic() {
+            self.analyzed = if self.uses_pcg() {
                 true
             } else {
                 self.ldlt
                     .analyze_pattern_with(&self.eliminated, self.options.ordering)
             };
         }
-        self.computed = if self.uses_ic() {
-            self.ic.compute(&self.eliminated)
+        self.computed = if self.uses_pcg() {
+            match self.pcg_preconditioner() {
+                PcgPreconditioner::BlockJacobi => self
+                    .block_jacobi
+                    .compute(&self.eliminated, &self.pcg_block_sizes),
+                preconditioner => self
+                    .ic
+                    .compute_with_preconditioner(&self.eliminated, &preconditioner),
+            }
         } else {
             self.analyzed && self.ldlt.factorize(&self.eliminated)
         };

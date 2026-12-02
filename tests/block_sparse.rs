@@ -12,6 +12,8 @@ use tinyopt::backend::{
 use tinyopt::block_sparse::{BlockSparseLdlt, BlockSparseMat};
 use tinyopt::block_sparse_types;
 use tinyopt::optimizers::lm;
+use tinyopt::options::{LinearSolverOptions, PcgPreconditioner};
+use tinyopt::sparse::SparseLinearSolvers;
 use tinyopt::{Cost, Options, Params, Summary};
 
 block_sparse_types!(TwoThree, [2, 3]);
@@ -118,6 +120,33 @@ fn schur_solver_matches_dense() {
     for j in 0..3 {
         for i in 0..3 {
             assert_relative_eq!(m.elem(i, j), inv.elem(2 + i, 2 + j), epsilon = 1e-9);
+        }
+    }
+}
+
+#[test]
+fn block_jacobi_pcg_uses_static_block_layout() {
+    let h = spd_block_matrix();
+    let dense = h.to_dense();
+    let b = [1.0, -2.0, 3.0, 0.5, 2.0];
+    let expected = dense_solve(&dense, &b);
+    let options = LinearSolverOptions {
+        method: LinearSolverMethod::Pcg,
+        pcg_preconditioner: PcgPreconditioner::BlockJacobi,
+        pcg_tolerance: 1e-12,
+        ..Default::default()
+    };
+    let sparse = h.to_sparse();
+    let mut sparse_solver = SparseLinearSolvers::new(options.clone());
+    assert!(sparse_solver.analyze_with_block_sizes(&sparse, 0, &[2, 3]));
+    let mut solver = BlockSparseLdlt::<TwoThree, f64>::new();
+    for num_reduced in [0, 2] {
+        assert!(solver.analyze_with_options(&h, num_reduced, &options));
+        assert!(solver.compute(&h));
+        let mut actual = vec![0.0; b.len()];
+        assert!(solver.solve_into(&h, &b, &mut actual));
+        for (got, want) in actual.iter().zip(&expected) {
+            assert_relative_eq!(*got, want, epsilon = 1e-9);
         }
     }
 }

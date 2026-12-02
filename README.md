@@ -24,7 +24,7 @@ residual or Jacobian buffers.
   parameters), covariance export, robust losses, custom parameter types and
   manifold retractions.
 - Linear solvers: dense LDLT/LLT/LU/QR/SVD, sparse LDLT (AMD), CHOLMOD (optional)
-  and IC(0)-preconditioned CG.
+  and PCG with IC(k), modified/threshold IC, or block-Jacobi preconditioning.
 - Backends: [`nalgebra`](https://crates.io/crates/nalgebra) (static + dynamic) or
   [`faer`](https://crates.io/crates/faer) (dynamic).
 

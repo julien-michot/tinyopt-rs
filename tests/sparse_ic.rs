@@ -5,7 +5,7 @@
 
 use approx::assert_relative_eq;
 use tinyopt::backend::{DenseVector, Dynamic, LinearSolverMethod, Matrix, zeros_vector};
-use tinyopt::options::LinearSolverOptions;
+use tinyopt::options::{LinearSolverOptions, PcgPreconditioner};
 use tinyopt::sparse::{IncompleteCholesky, PcgTermination, SparseLinearSolvers, SparseMatrix};
 
 fn chain_spd(n: usize) -> SparseMatrix<f64> {
@@ -37,6 +37,22 @@ fn grid_spd(n: usize) -> SparseMatrix<f64> {
         }
     }
     SparseMatrix::from_triplets(n * n, n * n, &triplets)
+}
+
+fn fill_spd() -> SparseMatrix<f64> {
+    SparseMatrix::from_triplets(
+        3,
+        3,
+        &[
+            (0, 0, 4.0),
+            (1, 1, 4.0),
+            (2, 2, 4.0),
+            (1, 0, -1.0),
+            (0, 1, -1.0),
+            (2, 0, -1.0),
+            (0, 2, -1.0),
+        ],
+    )
 }
 
 fn dense_solve(a: &SparseMatrix<f64>, b: &[f64]) -> Vec<f64> {
@@ -76,6 +92,67 @@ fn ic_rejects_non_positive_pivots() {
     let mut ic = IncompleteCholesky::<f64>::new();
     assert!(!ic.compute(&a.to_lower()));
     assert!(!ic.is_computed());
+}
+
+#[test]
+fn ic_with_fill_level_one_recovers_the_exact_cholesky_factor() {
+    let a = fill_spd();
+    let b = [1.0, -2.0, 3.0];
+    let expected = dense_solve(&a, &b);
+    let mut ic = IncompleteCholesky::<f64>::new();
+    assert!(ic.compute_with_fill_level(&a, 1));
+    let mut actual = vec![0.0; 3];
+    ic.apply(&b, &mut actual);
+    for (got, want) in actual.iter().zip(expected) {
+        assert_relative_eq!(*got, want, epsilon = 1e-12);
+    }
+}
+
+#[test]
+fn modified_and_threshold_ic_build_positive_preconditioners() {
+    let a = fill_spd();
+    let b = [1.0, -2.0, 3.0];
+    let mut modified = IncompleteCholesky::<f64>::new();
+    assert!(modified.compute_modified(&a));
+    let mut modified_result = vec![0.0; 3];
+    modified.apply(&b, &mut modified_result);
+
+    let mut threshold = IncompleteCholesky::<f64>::new();
+    assert!(threshold.compute_threshold(&a, 1, 100.0));
+    let mut threshold_result = vec![0.0; 3];
+    threshold.apply(&b, &mut threshold_result);
+    assert!(modified_result.iter().all(|value| value.is_finite()));
+    assert!(threshold_result.iter().all(|value| value.is_finite()));
+    assert_ne!(modified_result, threshold_result);
+}
+
+#[test]
+fn pcg_uses_configured_ic_variants() {
+    let a = fill_spd();
+    let b = [1.0, -2.0, 3.0];
+    let expected = dense_solve(&a, &b);
+    let preconditioners = [
+        PcgPreconditioner::IncompleteCholesky { fill_level: 1 },
+        PcgPreconditioner::ModifiedIncompleteCholesky,
+        PcgPreconditioner::ThresholdIncompleteCholesky {
+            fill_level: 1,
+            drop_tolerance: 0.1,
+        },
+    ];
+    for pcg_preconditioner in preconditioners {
+        let options = LinearSolverOptions {
+            method: LinearSolverMethod::Pcg,
+            pcg_preconditioner,
+            ..Default::default()
+        };
+        let mut solver = SparseLinearSolvers::<f64>::new(options);
+        assert!(solver.analyze(&a, 0));
+        assert!(solver.compute(&a));
+        let actual = solver.solve(&a, &b).expect("PCG solve");
+        for (got, want) in actual.iter().zip(&expected) {
+            assert_relative_eq!(*got, *want, epsilon = 1e-7);
+        }
+    }
 }
 
 #[test]
