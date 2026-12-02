@@ -67,6 +67,16 @@ pub enum PcgPreconditioner {
     },
     /// Independent dense Cholesky factors over the existing block layout.
     BlockJacobi,
+    /// One-hop symmetric additive Schwarz over the block adjacency graph.
+    ///
+    /// Requires block-layout metadata; local Cholesky corrections are summed
+    /// to keep the preconditioner symmetric for PCG.
+    AdditiveSchwarz,
+    /// Two-level additive Schwarz with a block-aggregated coarse correction.
+    ///
+    /// Requires at least one connected neighboring block pair with matching
+    /// block sizes, in addition to block-layout metadata.
+    TwoLevelAdditiveSchwarz,
 }
 
 impl Default for PcgPreconditioner {

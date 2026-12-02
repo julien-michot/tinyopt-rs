@@ -3,6 +3,7 @@
 
 //! Sparse matrices and solvers (dense-block/sparse parity with the C++ library).
 
+mod additive_schwarz;
 mod amd;
 mod block_jacobi;
 mod ic;
@@ -11,6 +12,7 @@ mod matrix;
 mod solvers;
 #[cfg(feature = "suitesparse")]
 mod suitesparse;
+mod two_level_schwarz;
 
 pub use amd::minimum_degree;
 pub use ic::IncompleteCholesky;

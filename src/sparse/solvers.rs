@@ -6,12 +6,14 @@
 use crate::backend::{DenseMatrix, DenseVector, Dynamic, LinearSolverMethod, solve, zeros_vector};
 use crate::options::{LinearSolverOptions, PcgPreconditioner};
 use crate::real::Real;
+use crate::sparse::additive_schwarz::AdditiveSchwarz;
 use crate::sparse::block_jacobi::BlockJacobi;
 use crate::sparse::ic::{IncompleteCholesky, symmetric_mul_vec_into};
 use crate::sparse::ldlt::SimplicialLdl;
 use crate::sparse::matrix::SparseMatrix;
 #[cfg(feature = "suitesparse")]
 use crate::sparse::suitesparse::CholmodSolver;
+use crate::sparse::two_level_schwarz::TwoLevelAdditiveSchwarz;
 
 /// Termination reason for the most recent PCG solve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +43,8 @@ pub struct SparseLinearSolvers<S> {
     /// Incomplete-Cholesky preconditioner for PCG.
     ic: IncompleteCholesky<S>,
     block_jacobi: BlockJacobi<S>,
+    additive_schwarz: AdditiveSchwarz<S>,
+    two_level_additive_schwarz: TwoLevelAdditiveSchwarz<S>,
     pcg_block_sizes: Vec<usize>,
     pcg_r: Vec<S>,
     pcg_z: Vec<S>,
@@ -271,6 +275,8 @@ impl<S: Real> SparseLinearSolvers<S> {
             refresh_ok: false,
             ic: IncompleteCholesky::new(),
             block_jacobi: BlockJacobi::default(),
+            additive_schwarz: AdditiveSchwarz::default(),
+            two_level_additive_schwarz: TwoLevelAdditiveSchwarz::default(),
             pcg_block_sizes: Vec::new(),
             pcg_r: Vec::new(),
             pcg_z: Vec::new(),
@@ -364,6 +370,8 @@ impl<S: Real> SparseLinearSolvers<S> {
             &preconditioner,
             &self.ic,
             &self.block_jacobi,
+            &mut self.additive_schwarz,
+            &mut self.two_level_additive_schwarz,
             &self.pcg_r,
             &mut self.pcg_z,
         ) {
@@ -392,6 +400,8 @@ impl<S: Real> SparseLinearSolvers<S> {
                 &preconditioner,
                 &self.ic,
                 &self.block_jacobi,
+                &mut self.additive_schwarz,
+                &mut self.two_level_additive_schwarz,
                 &self.pcg_r,
                 &mut self.pcg_z,
             ) {
@@ -414,11 +424,17 @@ impl<S: Real> SparseLinearSolvers<S> {
         preconditioner: &PcgPreconditioner,
         ic: &IncompleteCholesky<S>,
         block_jacobi: &BlockJacobi<S>,
+        additive_schwarz: &mut AdditiveSchwarz<S>,
+        two_level_additive_schwarz: &mut TwoLevelAdditiveSchwarz<S>,
         rhs: &[S],
         out: &mut [S],
     ) -> bool {
         match preconditioner {
             PcgPreconditioner::BlockJacobi => block_jacobi.apply(rhs, out),
+            PcgPreconditioner::AdditiveSchwarz => additive_schwarz.apply(rhs, out),
+            PcgPreconditioner::TwoLevelAdditiveSchwarz => {
+                two_level_additive_schwarz.apply(rhs, out)
+            }
             _ if ic.is_computed() && ic.dims() == rhs.len() => {
                 ic.apply(rhs, out);
                 true
@@ -440,6 +456,27 @@ impl<S: Real> SparseLinearSolvers<S> {
             Some(x)
         } else {
             None
+        }
+    }
+
+    fn analyze_eliminated(&mut self) -> bool {
+        if self.uses_pcg() {
+            match self.pcg_preconditioner() {
+                PcgPreconditioner::AdditiveSchwarz => self
+                    .additive_schwarz
+                    .analyze(&self.eliminated, &self.pcg_block_sizes),
+                PcgPreconditioner::TwoLevelAdditiveSchwarz => {
+                    self.two_level_additive_schwarz.analyze(
+                        &self.eliminated,
+                        &self.pcg_block_sizes,
+                        self.options.ordering,
+                    )
+                }
+                _ => true,
+            }
+        } else {
+            self.ldlt
+                .analyze_pattern_with(&self.eliminated, self.options.ordering)
         }
     }
 
@@ -500,7 +537,12 @@ impl<S: Real> SparseLinearSolvers<S> {
             self.pcg_block_sizes.extend_from_slice(&sizes[split..]);
         }
         if self.uses_pcg()
-            && matches!(self.pcg_preconditioner(), PcgPreconditioner::BlockJacobi)
+            && matches!(
+                self.pcg_preconditioner(),
+                PcgPreconditioner::BlockJacobi
+                    | PcgPreconditioner::AdditiveSchwarz
+                    | PcgPreconditioner::TwoLevelAdditiveSchwarz
+            )
             && self.pcg_block_sizes.is_empty()
         {
             return false;
@@ -539,12 +581,7 @@ impl<S: Real> SparseLinearSolvers<S> {
             .map(|j| h.column(j).filter(|&(i, _)| i >= j).count())
             .sum();
         self.refresh_ok = lower_count == self.eliminated.values().len();
-        self.analyzed = if self.uses_pcg() {
-            true
-        } else {
-            self.ldlt
-                .analyze_pattern_with(&self.eliminated, self.options.ordering)
-        };
+        self.analyzed = self.analyze_eliminated();
         self.computed = false;
         self.analyzed
     }
@@ -590,18 +627,23 @@ impl<S: Real> SparseLinearSolvers<S> {
                 .refresh_lower_block_from(h, self.num_reduced);
         if !reused {
             self.eliminated = self.eliminated_block(h, self.num_reduced).to_lower();
-            self.analyzed = if self.uses_pcg() {
-                true
-            } else {
-                self.ldlt
-                    .analyze_pattern_with(&self.eliminated, self.options.ordering)
-            };
+            self.analyzed = self.analyze_eliminated();
+        }
+        if !self.analyzed {
+            self.computed = false;
+            return false;
         }
         self.computed = if self.uses_pcg() {
             match self.pcg_preconditioner() {
                 PcgPreconditioner::BlockJacobi => self
                     .block_jacobi
                     .compute(&self.eliminated, &self.pcg_block_sizes),
+                PcgPreconditioner::AdditiveSchwarz => {
+                    self.additive_schwarz.compute(&self.eliminated)
+                }
+                PcgPreconditioner::TwoLevelAdditiveSchwarz => {
+                    self.two_level_additive_schwarz.compute(&self.eliminated)
+                }
                 preconditioner => self
                     .ic
                     .compute_with_preconditioner(&self.eliminated, &preconditioner),

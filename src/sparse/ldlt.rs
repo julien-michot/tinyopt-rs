@@ -333,43 +333,56 @@ impl<S: Real> SimplicialLdl<S> {
         }
     }
 
-    /// Solve into a caller-provided buffer (no allocation).
+    /// Solve into a caller-provided buffer.
     pub fn solve_into(&self, rhs: &[S], out: &mut [S]) -> bool {
         if !self.computed || rhs.len() != self.n || out.len() != self.n {
             return false;
         }
+        let mut work = vec![S::zero(); self.n];
+        self.solve_into_with_workspace(rhs, out, &mut work)
+    }
+
+    pub(crate) fn solve_into_with_workspace(
+        &self,
+        rhs: &[S],
+        out: &mut [S],
+        work: &mut [S],
+    ) -> bool {
+        if !self.computed || rhs.len() != self.n || out.len() != self.n || work.len() != self.n {
+            return false;
+        }
         let n = self.n;
         // Permute the right-hand side into the elimination order.
-        let mut x = vec![S::zero(); n];
+        work.fill(S::zero());
         for (i, v) in rhs.iter().enumerate() {
-            x[self.inv_perm[i]] = *v;
+            work[self.inv_perm[i]] = *v;
         }
 
         // Forward substitution: L y = b (unit lower triangular).
         for j in 0..n {
-            let xj = x[j];
+            let xj = work[j];
             if xj == S::zero() {
                 continue;
             }
             for p in self.lp[j]..self.lp[j + 1] {
-                x[self.li[p]] -= self.lx[p] * xj;
+                work[self.li[p]] -= self.lx[p] * xj;
             }
         }
         // Diagonal scaling.
-        for (xi, di) in x.iter_mut().zip(&self.d) {
+        for (xi, di) in work.iter_mut().zip(&self.d) {
             *xi /= *di;
         }
         // Backward substitution: Lᵀ x = z.
         for j in (0..n).rev() {
-            let mut acc = x[j];
+            let mut acc = work[j];
             for p in self.lp[j]..self.lp[j + 1] {
-                acc -= self.lx[p] * x[self.li[p]];
+                acc -= self.lx[p] * work[self.li[p]];
             }
-            x[j] = acc;
+            work[j] = acc;
         }
 
         // Unpermute the solution back to the original ordering.
-        for (i, v) in x.iter().enumerate() {
+        for (i, v) in work.iter().enumerate() {
             out[self.perm[i]] = *v;
         }
 

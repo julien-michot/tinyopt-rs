@@ -156,6 +156,62 @@ fn pcg_uses_configured_ic_variants() {
 }
 
 #[test]
+fn additive_schwarz_requires_block_layout_metadata() {
+    let a = chain_spd(4);
+    let options = LinearSolverOptions {
+        method: LinearSolverMethod::Pcg,
+        pcg_preconditioner: PcgPreconditioner::AdditiveSchwarz,
+        ..Default::default()
+    };
+    let mut solver = SparseLinearSolvers::<f64>::new(options);
+    assert!(!solver.analyze(&a, 0));
+}
+
+#[test]
+fn two_level_additive_schwarz_requires_a_coarsenable_block_pair() {
+    let a = chain_spd(3);
+    let options = LinearSolverOptions {
+        method: LinearSolverMethod::Pcg,
+        pcg_preconditioner: PcgPreconditioner::TwoLevelAdditiveSchwarz,
+        ..Default::default()
+    };
+    let mut solver = SparseLinearSolvers::<f64>::new(options);
+    assert!(!solver.analyze_with_block_sizes(&a, 0, &[1, 2]));
+}
+
+#[test]
+fn two_level_additive_schwarz_refreshes_coarse_values() {
+    let mut full = chain_spd(4);
+    let mut a = full.to_lower();
+    let b = [1.0, -2.0, 3.0, 0.5];
+    let options = LinearSolverOptions {
+        method: LinearSolverMethod::Pcg,
+        pcg_preconditioner: PcgPreconditioner::TwoLevelAdditiveSchwarz,
+        pcg_tolerance: 1e-12,
+        ..Default::default()
+    };
+    let mut solver = SparseLinearSolvers::<f64>::new(options);
+    assert!(solver.analyze_with_block_sizes(&a, 0, &[1, 1, 1, 1]));
+    assert!(solver.compute(&a));
+    let actual = solver.solve(&a, &b).expect("initial two-level solve");
+    let expected = dense_solve(&full, &b);
+    for (got, want) in actual.iter().zip(&expected) {
+        assert_relative_eq!(*got, *want, epsilon = 1e-10);
+    }
+
+    a.set_coeff(0, 0, 5.0);
+    a.set_coeff(2, 2, 6.0);
+    full.set_coeff(0, 0, 5.0);
+    full.set_coeff(2, 2, 6.0);
+    assert!(solver.compute(&a));
+    let actual = solver.solve(&a, &b).expect("refreshed two-level solve");
+    let expected = dense_solve(&full, &b);
+    for (got, want) in actual.iter().zip(&expected) {
+        assert_relative_eq!(*got, *want, epsilon = 1e-10);
+    }
+}
+
+#[test]
 fn preconditioned_cg_matches_ldlt_on_a_2d_laplacian() {
     let n = 20;
     let a = grid_spd(n);

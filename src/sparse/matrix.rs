@@ -159,6 +159,10 @@ impl<S: Real> SparseMatrix<S> {
         &self.values
     }
 
+    pub(crate) fn values_mut(&mut self) -> &mut [S] {
+        &mut self.values
+    }
+
     /// Iterate over `(row, col, value)`.
     pub fn iter(&self) -> impl Iterator<Item = (usize, usize, S)> + '_ {
         (0..self.ncols).flat_map(move |j| {
