@@ -1207,7 +1207,7 @@ dependencies = [
 
 [[package]]
 name = "tinyopt"
-version = "0.8.0"
+version = "0.8.3"
 dependencies = [
  "cc",
  "log",

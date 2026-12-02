@@ -39,10 +39,10 @@ fmt = "cargo fmt --all -- --check && cargo fmt --manifest-path benchmarks/compar
 clippy = "cargo clippy --all-targets -- -D warnings"
 doc = "cargo doc --no-deps"
 bench = "cargo bench --bench dense"
-examples = "for e in astronomy biology computer_vision finance physics robotics signal_processing; do cargo run -q --example $e || exit 1; done"
+examples = "cargo run -q --example astronomy && cargo run -q --example biology && cargo run -q --example computer_vision && cargo run -q --example finance && cargo run -q --example physics && cargo run -q --example robotics && cargo run -q --example signal_processing"
 ci = { depends-on = ["fmt", "clippy", "test-nalgebra", "test-faer"] }
 bench-quick = { cmd = "cargo run --release --manifest-path benchmarks/compare/Cargo.toml -- run --quick --out benchmarks/compare/results", default-environment = "bench" }
 bench-compare = { cmd = "cargo run --release --manifest-path benchmarks/compare/Cargo.toml -- run --out benchmarks/compare/results", default-environment = "bench" }
 bench-report = { cmd = "python benchmarks/compare/report.py --input benchmarks/compare/results/results.json --output-dir benchmarks/compare/results/report --format both", default-environment = "bench" }
-bench-cpp = { cmd = "cd ../exp-mop && pixi run build-bench", description = "Build the C++ tinyopt benchmark binary (sibling checkout)" }
+bench-cpp = { cmd = "cd ../tinyopt && pixi run build-bench", description = "Build the C++ tinyopt benchmark binary (sibling checkout)" }
 clippy-bench = { cmd = "cargo clippy --manifest-path benchmarks/compare/Cargo.toml --release -- -D warnings", default-environment = "bench" }
