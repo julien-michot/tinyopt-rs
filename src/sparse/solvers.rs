@@ -12,6 +12,17 @@ use crate::sparse::matrix::SparseMatrix;
 #[cfg(feature = "suitesparse")]
 use crate::sparse::suitesparse::CholmodSolver;
 
+/// Termination reason for the most recent PCG solve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PcgTermination {
+    /// The relative residual reached the configured tolerance.
+    Converged,
+    /// The iteration limit was reached before convergence.
+    IterationLimit,
+    /// PCG could not continue because its state or curvature was invalid.
+    Breakdown,
+}
+
 /// Sparse linear solver with optional Schur-complement partitioning.
 ///
 /// Mirrors tinyopt's `SparseLinearSolvers`: the reduced block is the **head**
@@ -32,6 +43,7 @@ pub struct SparseLinearSolvers<S> {
     pcg_z: Vec<S>,
     pcg_p: Vec<S>,
     pcg_ap: Vec<S>,
+    last_pcg_termination: Option<PcgTermination>,
     analyzed: bool,
     computed: bool,
     num_reduced: usize,
@@ -128,6 +140,7 @@ impl<S: Real> SparseLinearSolvers<S> {
             pcg_z: Vec::new(),
             pcg_p: Vec::new(),
             pcg_ap: Vec::new(),
+            last_pcg_termination: None,
             analyzed: false,
             computed: false,
             num_reduced: 0,
@@ -160,7 +173,9 @@ impl<S: Real> SparseLinearSolvers<S> {
     /// Solve the eliminated block into `out`, reusing the caller's buffer.
     fn solve_eliminated_into(&mut self, rhs: &[S], out: &mut [S]) -> bool {
         if self.uses_ic() {
-            return self.solve_pcg(rhs, out);
+            let termination = self.solve_pcg(rhs, out);
+            self.last_pcg_termination = Some(termination);
+            return termination == PcgTermination::Converged;
         }
         #[cfg(feature = "suitesparse")]
         if self.uses_cholmod() {
@@ -173,15 +188,15 @@ impl<S: Real> SparseLinearSolvers<S> {
     }
 
     /// Preconditioned conjugate gradient with the IC(0) factor.
-    fn solve_pcg(&mut self, rhs: &[S], out: &mut [S]) -> bool {
+    fn solve_pcg(&mut self, rhs: &[S], out: &mut [S]) -> PcgTermination {
         let n = rhs.len();
         if !self.ic.is_computed() || self.ic.dims() != n || out.len() != n {
-            return false;
+            return PcgTermination::Breakdown;
         }
         out.fill(S::zero());
         let rhs_norm2 = dot(rhs, rhs);
         if rhs_norm2 == S::zero() {
-            return true;
+            return PcgTermination::Converged;
         }
         let tolerance = S::from_f64(self.options.pcg_tolerance).expect("tolerance fits");
         let stop = tolerance * tolerance * rhs_norm2;
@@ -200,7 +215,7 @@ impl<S: Real> SparseLinearSolvers<S> {
             symmetric_mul_vec_into(&self.eliminated, &self.pcg_p, &mut self.pcg_ap);
             let pap = dot(&self.pcg_p, &self.pcg_ap);
             if pap <= S::zero() || !pap.is_finite() {
-                return false;
+                return PcgTermination::Breakdown;
             }
             let alpha = rz / pap;
             for (x, p) in out.iter_mut().zip(&self.pcg_p) {
@@ -210,12 +225,12 @@ impl<S: Real> SparseLinearSolvers<S> {
                 *r -= alpha * *ap;
             }
             if dot(&self.pcg_r, &self.pcg_r) <= stop {
-                return true;
+                return PcgTermination::Converged;
             }
             self.ic.apply(&self.pcg_r, &mut self.pcg_z);
             let rz_new = dot(&self.pcg_r, &self.pcg_z);
             if rz_new <= S::zero() || !rz_new.is_finite() {
-                return false;
+                return PcgTermination::Breakdown;
             }
             let beta = rz_new / rz;
             for (p, z) in self.pcg_p.iter_mut().zip(&self.pcg_z) {
@@ -223,7 +238,12 @@ impl<S: Real> SparseLinearSolvers<S> {
             }
             rz = rz_new;
         }
-        self.pcg_r.iter().all(|v| v.is_finite())
+        PcgTermination::IterationLimit
+    }
+
+    /// Termination reason from the most recent solve, if it used PCG.
+    pub fn last_pcg_termination(&self) -> Option<PcgTermination> {
+        self.last_pcg_termination
     }
 
     /// Solve the eliminated block (full matrix when there is no Schur
@@ -348,6 +368,7 @@ impl<S: Real> SparseLinearSolvers<S> {
 
     /// Solve `H x = rhs` using the cached factorization.
     pub fn solve(&mut self, h: &SparseMatrix<S>, rhs: &[S]) -> Option<Vec<S>> {
+        self.last_pcg_termination = None;
         if !self.computed || self.num_reduced == usize::MAX || rhs.len() != h.nrows() {
             return None;
         }

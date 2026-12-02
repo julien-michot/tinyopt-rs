@@ -6,7 +6,7 @@
 use approx::assert_relative_eq;
 use tinyopt::backend::{DenseVector, Dynamic, LinearSolverMethod, Matrix, zeros_vector};
 use tinyopt::options::LinearSolverOptions;
-use tinyopt::sparse::{IncompleteCholesky, SparseLinearSolvers, SparseMatrix};
+use tinyopt::sparse::{IncompleteCholesky, PcgTermination, SparseLinearSolvers, SparseMatrix};
 
 fn chain_spd(n: usize) -> SparseMatrix<f64> {
     let mut triplets = Vec::new();
@@ -94,6 +94,10 @@ fn preconditioned_cg_matches_ldlt_on_a_2d_laplacian() {
     assert!(solver.analyze(&a, 0));
     assert!(solver.compute(&a));
     let x = solver.solve(&a, &b).expect("IC-PCG solve");
+    assert_eq!(
+        solver.last_pcg_termination(),
+        Some(PcgTermination::Converged)
+    );
     for (got, want) in x.iter().zip(&expected) {
         assert_relative_eq!(*got, *want, epsilon = 1e-7);
     }
@@ -111,7 +115,31 @@ fn preconditioned_cg_handles_a_zero_right_hand_side() {
     assert!(solver.compute(&a));
     let dims = a.nrows();
     let x = solver.solve(&a, &vec![0.0; dims]).expect("zero solve");
+    assert_eq!(
+        solver.last_pcg_termination(),
+        Some(PcgTermination::Converged)
+    );
     assert!(x.iter().all(|v| *v == 0.0));
+}
+
+#[test]
+fn preconditioned_cg_reports_iteration_limit_without_convergence() {
+    let a = grid_spd(5);
+    let b: Vec<f64> = (0..a.nrows()).map(|i| (i as f64 * 0.7).sin()).collect();
+    let options = LinearSolverOptions {
+        method: LinearSolverMethod::IncompleteCholesky,
+        pcg_tolerance: 1e-14,
+        pcg_max_iters: 1,
+        ..Default::default()
+    };
+    let mut solver = SparseLinearSolvers::<f64>::new(options);
+    assert!(solver.analyze(&a, 0));
+    assert!(solver.compute(&a));
+    assert!(solver.solve(&a, &b).is_none());
+    assert_eq!(
+        solver.last_pcg_termination(),
+        Some(PcgTermination::IterationLimit)
+    );
 }
 
 #[test]

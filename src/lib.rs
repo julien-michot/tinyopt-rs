@@ -66,7 +66,9 @@ pub use params_pack::{PackValues, ParamsPack};
 #[cfg(feature = "rayon")]
 pub use rayon;
 pub use real::Real;
-pub use sparse::{SimplicialLdl, SparseLinearSolvers, SparseMat, SparseMatf, SparseMatrix};
+pub use sparse::{
+    PcgTermination, SimplicialLdl, SparseLinearSolvers, SparseMat, SparseMatf, SparseMatrix,
+};
 pub use stop_reasons::StopReason;
 pub use summary::{History, Summary};
 

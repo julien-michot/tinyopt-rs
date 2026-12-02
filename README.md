@@ -733,6 +733,10 @@ pixi run bench-quick # run the short cross-library benchmark suite
 
 Use `pixi task list` to see all available tasks.
 
-## License
+## Roadmap 🗺️
+
+See [Tinyopt's roadmap](https://github.com/julien-michot/tinyopt#roadmap-%EF%B8%8F).
+
+## License 📑
 
 Apache-2.0. See the `LICENSE` file in the repository.
