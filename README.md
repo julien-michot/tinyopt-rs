@@ -613,7 +613,8 @@ assert!(scale > 0.0 && scale <= 1.0);
 ```
 
 Classical norms (`squared_l2`, `l2`, `l1`, `linf`), robust M-estimators (`huber`,
-`tukey`, `arctan`, `cauchy`, `geman_mcclure`, `blake_zisserman`, `truncated`),
+`tukey`, `arctan`, `cauchy`, `geman_mcclure`, `blake_zisserman`, `truncated`,
+`welsch`, `pseudo_huber`, `fair`, `huberized_l1_l2`, `hampel`, `log_cosh`, `barron`),
 Mahalanobis whitening, activations and distances are available under `tinyopt::losses`
 and `tinyopt::distances`.
 
