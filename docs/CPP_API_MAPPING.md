@@ -118,6 +118,9 @@ cost itself, the gradient is its derivative, and the Hessian approximation is
 | `losses::Huber(n2, th2)` | `losses::huber(n2, th2)` |
 | `losses::Huber(n2, th2, true)` | `losses::huber_with_scale(n2, th2)` |
 | `losses::HuberLoss(x, th2, true)` | `losses::huber_loss_with_scale(&x, th2)` |
+| `losses::HuberizedL1L2/TruncatedHuber(n2, c1², c2²)` | `losses::huberized_l1_l2/truncated_huber(n2, c1², c2²)` |
+| `losses::HuberizedL1L2/TruncatedHuber(n2, c1², c2², true)` | `losses::huberized_l1_l2_with_scale/truncated_huber_with_scale(n2, c1², c2²)` |
+| `losses::HuberizedL1L2Loss/TruncatedHuberLoss(x, c1², c2², true)` | `losses::huberized_l1_l2_loss_with_scale/truncated_huber_loss_with_scale(&x, c1², c2²)` |
 | `losses::Truncated/Tukey/Arctan/Cauchy/GemanMcClure/BlakeZisserman` | same snake_case names |
 | `losses::HuberWeight` | `losses::huber_weight` |
 | `losses::HuberLossValue` | `losses::huber_loss_value` |
