@@ -5,6 +5,7 @@
 
 use num_traits::Float;
 
+use crate::backend::{DenseMatrix, Dynamic, Matrix};
 use crate::real::Real;
 use crate::sparse::matrix::SparseMatrix;
 
@@ -29,6 +30,24 @@ impl<S> Default for BlockJacobi<S> {
 
 impl<S: Real> BlockJacobi<S> {
     pub(crate) fn compute(&mut self, a: &SparseMatrix<S>, block_sizes: &[usize]) -> bool {
+        self.compute_with_coeff(a.nrows(), a.ncols(), block_sizes, |row, col| {
+            a.coeff(row, col)
+        })
+    }
+
+    pub(crate) fn compute_dense(&mut self, a: &Matrix<S, Dynamic>, block_sizes: &[usize]) -> bool {
+        self.compute_with_coeff(a.nrows(), a.ncols(), block_sizes, |row, col| {
+            a.elem(row, col)
+        })
+    }
+
+    fn compute_with_coeff(
+        &mut self,
+        nrows: usize,
+        ncols: usize,
+        block_sizes: &[usize],
+        mut coeff: impl FnMut(usize, usize) -> S,
+    ) -> bool {
         self.computed = false;
         let Some(total_size) = block_sizes
             .iter()
@@ -36,11 +55,11 @@ impl<S: Real> BlockJacobi<S> {
         else {
             return false;
         };
-        if a.nrows() == 0
-            || a.nrows() != a.ncols()
+        if nrows == 0
+            || nrows != ncols
             || block_sizes.is_empty()
             || block_sizes.contains(&0)
-            || total_size != a.nrows()
+            || total_size != nrows
         {
             return false;
         }
@@ -65,7 +84,7 @@ impl<S: Real> BlockJacobi<S> {
             self.factors.resize(factor_end, S::zero());
             for row in 0..size {
                 for col in 0..=row {
-                    let mut value = a.coeff(scalar_start + row, scalar_start + col);
+                    let mut value = coeff(scalar_start + row, scalar_start + col);
                     for k in 0..col {
                         value -= self.factors[factor_start + row * size + k]
                             * self.factors[factor_start + col * size + k];

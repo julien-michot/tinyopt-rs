@@ -67,6 +67,10 @@ pub enum PcgPreconditioner {
     },
     /// Independent dense Cholesky factors over the existing block layout.
     BlockJacobi,
+    /// Block-Jacobi preconditioner for the reduced Schur complement.
+    ///
+    /// Requires a nonempty reduced block and block-layout metadata.
+    SchurJacobi,
     /// One-hop symmetric additive Schwarz over the block adjacency graph.
     ///
     /// Requires block-layout metadata; local Cholesky corrections are summed

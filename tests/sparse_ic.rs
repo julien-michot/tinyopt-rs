@@ -294,3 +294,31 @@ fn preconditioned_cg_with_a_schur_partition() {
         assert_relative_eq!(*got, *want, epsilon = 1e-6);
     }
 }
+
+#[test]
+fn schur_jacobi_pcg_preconditions_the_reduced_system() {
+    let a = chain_spd(5);
+    let b = [1.0, -2.0, 3.0, 0.5, 2.0];
+    let expected = dense_solve(&a, &b);
+    let options = LinearSolverOptions {
+        method: LinearSolverMethod::Pcg,
+        pcg_preconditioner: PcgPreconditioner::SchurJacobi,
+        pcg_tolerance: 1e-12,
+        ..Default::default()
+    };
+    let mut solver = SparseLinearSolvers::<f64>::new(options);
+
+    assert!(!solver.analyze(&a, 2));
+    assert!(!solver.analyze_with_block_sizes(&a, 0, &[2, 3]));
+    assert!(solver.analyze_with_block_sizes(&a, 2, &[2, 3]));
+    assert!(solver.compute(&a));
+    let actual = solver.solve(&a, &b).expect("Schur-Jacobi PCG solve");
+
+    assert_eq!(
+        solver.last_pcg_termination(),
+        Some(PcgTermination::Converged)
+    );
+    for (got, want) in actual.iter().zip(&expected) {
+        assert_relative_eq!(*got, *want, epsilon = 1e-10);
+    }
+}

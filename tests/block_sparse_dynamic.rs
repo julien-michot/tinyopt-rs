@@ -181,6 +181,36 @@ fn block_jacobi_pcg_uses_dynamic_block_layout() {
 }
 
 #[test]
+fn schur_jacobi_pcg_uses_dynamic_reduced_block_layout() {
+    let mut h = BlockSparseMatX::<f64>::new(&[2, 3], &[1, 1]);
+    h.set_block(0, 0, &[4.0, 0.0, 0.0, 4.0]);
+    h.set_block(1, 1, &[5.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 5.0]);
+    h.set_block(0, 1, &[0.2; 6]);
+    let rhs = [1.0, -2.0, 3.0, 0.5, 2.0];
+    let dense = symmetric_dense(h.to_sparse());
+    let mut dense_rhs = zeros_vector::<f64, Dynamic>(rhs.len());
+    for (index, value) in rhs.iter().enumerate() {
+        dense_rhs.set_at(index, *value);
+    }
+    let expected =
+        tinyopt::backend::solve::<f64, Dynamic>(LinearSolverMethod::Ldlt, &dense, &dense_rhs)
+            .expect("dense solve");
+    let options = LinearSolverOptions {
+        method: LinearSolverMethod::Pcg,
+        pcg_preconditioner: PcgPreconditioner::SchurJacobi,
+        pcg_tolerance: 1e-12,
+        ..Default::default()
+    };
+
+    let actual = h
+        .solve(&options, &rhs, 2)
+        .expect("dynamic Schur-Jacobi PCG solve");
+    for (index, value) in actual.iter().enumerate() {
+        assert_relative_eq!(*value, expected.at(index), epsilon = 1e-10);
+    }
+}
+
+#[test]
 fn additive_schwarz_pcg_uses_dynamic_block_overlap() {
     let mut h = BlockSparseMatX::<f64>::new(&[1], &[4]);
     for i in 0..4 {

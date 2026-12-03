@@ -166,6 +166,29 @@ fn block_jacobi_pcg_uses_static_block_layout() {
 }
 
 #[test]
+fn schur_jacobi_pcg_uses_static_reduced_block_layout() {
+    let h = spd_block_matrix();
+    let dense = symmetric_dense(&h.to_sparse());
+    let rhs = [1.0, -2.0, 3.0, 0.5, 2.0];
+    let expected = dense_solve(&dense, &rhs);
+    let options = LinearSolverOptions {
+        method: LinearSolverMethod::Pcg,
+        pcg_preconditioner: PcgPreconditioner::SchurJacobi,
+        pcg_tolerance: 1e-12,
+        ..Default::default()
+    };
+    let mut solver = BlockSparseLdlt::<TwoThree, f64>::new();
+    assert!(solver.analyze_with_options(&h, 2, &options));
+    assert!(solver.compute(&h));
+    let mut actual = vec![0.0; rhs.len()];
+    assert!(solver.solve_into(&h, &rhs, &mut actual));
+
+    for (got, want) in actual.iter().zip(&expected) {
+        assert_relative_eq!(*got, *want, epsilon = 1e-10);
+    }
+}
+
+#[test]
 fn additive_schwarz_pcg_uses_one_hop_block_overlap() {
     let h = spd_block_matrix();
     let dense = symmetric_dense(&h.to_sparse());

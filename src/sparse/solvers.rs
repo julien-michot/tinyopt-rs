@@ -3,7 +3,9 @@
 
 //! Scalar sparse linear solvers, including the column-streamed Schur path.
 
-use crate::backend::{DenseMatrix, DenseVector, Dynamic, LinearSolverMethod, solve, zeros_vector};
+use crate::backend::{
+    DenseMatrix, DenseVector, Dynamic, LinearSolverMethod, Matrix, solve, zeros_vector,
+};
 use crate::options::{LinearSolverOptions, PcgPreconditioner};
 use crate::real::Real;
 use crate::sparse::additive_schwarz::AdditiveSchwarz;
@@ -43,8 +45,10 @@ pub struct SparseLinearSolvers<S> {
     /// Incomplete-Cholesky preconditioner for PCG.
     ic: IncompleteCholesky<S>,
     block_jacobi: BlockJacobi<S>,
+    schur_jacobi: BlockJacobi<S>,
     additive_schwarz: AdditiveSchwarz<S>,
     two_level_additive_schwarz: TwoLevelAdditiveSchwarz<S>,
+    pcg_reduced_block_sizes: Vec<usize>,
     pcg_block_sizes: Vec<usize>,
     pcg_r: Vec<S>,
     pcg_z: Vec<S>,
@@ -275,8 +279,10 @@ impl<S: Real> SparseLinearSolvers<S> {
             refresh_ok: false,
             ic: IncompleteCholesky::new(),
             block_jacobi: BlockJacobi::default(),
+            schur_jacobi: BlockJacobi::default(),
             additive_schwarz: AdditiveSchwarz::default(),
             two_level_additive_schwarz: TwoLevelAdditiveSchwarz::default(),
+            pcg_reduced_block_sizes: Vec::new(),
             pcg_block_sizes: Vec::new(),
             pcg_r: Vec::new(),
             pcg_z: Vec::new(),
@@ -300,11 +306,20 @@ impl<S: Real> SparseLinearSolvers<S> {
     }
 
     fn pcg_preconditioner(&self) -> PcgPreconditioner {
-        if self.options.method == LinearSolverMethod::IncompleteCholesky {
+        if self.options.method == LinearSolverMethod::IncompleteCholesky || self.uses_schur_jacobi()
+        {
             PcgPreconditioner::IncompleteCholesky { fill_level: 0 }
         } else {
             self.options.pcg_preconditioner.clone()
         }
+    }
+
+    fn uses_schur_jacobi(&self) -> bool {
+        self.options.method == LinearSolverMethod::Pcg
+            && matches!(
+                self.options.pcg_preconditioner,
+                PcgPreconditioner::SchurJacobi
+            )
     }
 
     /// Whether the configured method factorizes the dense conversion instead
@@ -420,6 +435,83 @@ impl<S: Real> SparseLinearSolvers<S> {
         PcgTermination::IterationLimit
     }
 
+    fn solve_schur_pcg(
+        &mut self,
+        a: &Matrix<S, Dynamic>,
+        rhs: &[S],
+        out: &mut [S],
+    ) -> PcgTermination {
+        let n = rhs.len();
+        if a.nrows() != n || a.ncols() != n || out.len() != n {
+            return PcgTermination::Breakdown;
+        }
+        if !self
+            .schur_jacobi
+            .compute_dense(a, &self.pcg_reduced_block_sizes)
+        {
+            return PcgTermination::Breakdown;
+        }
+
+        out.fill(S::zero());
+        let rhs_norm2 = dot(rhs, rhs);
+        if rhs_norm2 == S::zero() {
+            return PcgTermination::Converged;
+        }
+        if !self.options.pcg_tolerance.is_finite() || self.options.pcg_tolerance < 0.0 {
+            return PcgTermination::Breakdown;
+        }
+        let Some(tolerance) = S::from_f64(self.options.pcg_tolerance) else {
+            return PcgTermination::Breakdown;
+        };
+        let stop = tolerance * tolerance * rhs_norm2;
+        let max_iters = self.options.pcg_max_iters as usize;
+
+        self.pcg_r.clear();
+        self.pcg_r.extend_from_slice(rhs);
+        self.pcg_z.resize(n, S::zero());
+        self.pcg_p.resize(n, S::zero());
+        self.pcg_ap.resize(n, S::zero());
+        if !self.schur_jacobi.apply(&self.pcg_r, &mut self.pcg_z) {
+            return PcgTermination::Breakdown;
+        }
+        self.pcg_p.copy_from_slice(&self.pcg_z);
+        let mut rz = dot(&self.pcg_r, &self.pcg_z);
+        if rz <= S::zero() || !rz.is_finite() {
+            return PcgTermination::Breakdown;
+        }
+
+        for _ in 0..max_iters {
+            symmetric_dense_mul_vec_into(a, &self.pcg_p, &mut self.pcg_ap);
+            let pap = dot(&self.pcg_p, &self.pcg_ap);
+            if pap <= S::zero() || !pap.is_finite() {
+                return PcgTermination::Breakdown;
+            }
+            let alpha = rz / pap;
+            for (x, p) in out.iter_mut().zip(&self.pcg_p) {
+                *x += alpha * *p;
+            }
+            for (r, ap) in self.pcg_r.iter_mut().zip(&self.pcg_ap) {
+                *r -= alpha * *ap;
+            }
+            if dot(&self.pcg_r, &self.pcg_r) <= stop {
+                return PcgTermination::Converged;
+            }
+            if !self.schur_jacobi.apply(&self.pcg_r, &mut self.pcg_z) {
+                return PcgTermination::Breakdown;
+            }
+            let rz_new = dot(&self.pcg_r, &self.pcg_z);
+            if rz_new <= S::zero() || !rz_new.is_finite() {
+                return PcgTermination::Breakdown;
+            }
+            let beta = rz_new / rz;
+            for (p, z) in self.pcg_p.iter_mut().zip(&self.pcg_z) {
+                *p = *z + beta * *p;
+            }
+            rz = rz_new;
+        }
+        PcgTermination::IterationLimit
+    }
+
     fn apply_pcg_preconditioner(
         preconditioner: &PcgPreconditioner,
         ic: &IncompleteCholesky<S>,
@@ -485,8 +577,8 @@ impl<S: Real> SparseLinearSolvers<S> {
         self.analyze_with_optional_block_sizes(h, num_reduced, None)
     }
 
-    /// Analyze the sparsity pattern, using the given scalar block sizes for
-    /// block-Jacobi preconditioning.
+    /// Analyze the sparsity pattern, using scalar block sizes for
+    /// block-based PCG preconditioning.
     pub fn analyze_with_block_sizes(
         &mut self,
         h: &SparseMatrix<S>,
@@ -505,6 +597,7 @@ impl<S: Real> SparseLinearSolvers<S> {
         self.analyzed = false;
         self.computed = false;
         self.num_reduced = usize::MAX;
+        self.pcg_reduced_block_sizes.clear();
         self.pcg_block_sizes.clear();
         if h.nrows() != h.ncols() || h.nrows() == 0 || num_reduced >= h.nrows() {
             return false;
@@ -534,7 +627,13 @@ impl<S: Real> SparseLinearSolvers<S> {
             let Some(split) = split else {
                 return false;
             };
+            self.pcg_reduced_block_sizes
+                .extend_from_slice(&sizes[..split]);
             self.pcg_block_sizes.extend_from_slice(&sizes[split..]);
+        }
+        if self.uses_schur_jacobi() && (num_reduced == 0 || self.pcg_reduced_block_sizes.is_empty())
+        {
+            return false;
         }
         if self.uses_pcg()
             && matches!(
@@ -715,7 +814,22 @@ impl<S: Real> SparseLinearSolvers<S> {
         for r in 0..nr {
             reduced_rhs.set_at(r, rhs[r] - cy[r]);
         }
-        let xr = solve::<S, Dynamic>(LinearSolverMethod::Ldlt, &reduced, &reduced_rhs)?;
+        let xr = if self.uses_schur_jacobi() {
+            let rhs: Vec<S> = (0..nr).map(|r| reduced_rhs.at(r)).collect();
+            let mut solution = vec![S::zero(); nr];
+            let termination = self.solve_schur_pcg(&reduced, &rhs, &mut solution);
+            self.last_pcg_termination = Some(termination);
+            if termination != PcgTermination::Converged {
+                return None;
+            }
+            let mut vector = zeros_vector::<S, Dynamic>(nr);
+            for (r, value) in solution.into_iter().enumerate() {
+                vector.set_at(r, value);
+            }
+            vector
+        } else {
+            solve::<S, Dynamic>(LinearSolverMethod::Ldlt, &reduced, &reduced_rhs)?
+        };
 
         // Back-substitution of the eliminated block.
         let mut ct_xr_rhs = zeros_vector::<S, Dynamic>(ne);
@@ -782,6 +896,19 @@ impl<S: Real> SparseLinearSolvers<S> {
     fn eliminated_block(&self, h: &SparseMatrix<S>, num_reduced: usize) -> SparseMatrix<S> {
         let n = h.nrows();
         h.submatrix(num_reduced, n, num_reduced, n)
+    }
+}
+
+fn symmetric_dense_mul_vec_into<S: Real>(a: &Matrix<S, Dynamic>, x: &[S], out: &mut [S]) {
+    out.fill(S::zero());
+    for col in 0..x.len() {
+        for row in col..x.len() {
+            let value = a.elem(row, col);
+            out[row] += value * x[col];
+            if row != col {
+                out[col] += value * x[row];
+            }
+        }
     }
 }
 

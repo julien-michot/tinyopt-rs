@@ -110,6 +110,7 @@ impl<S: Real> IncompleteCholesky<S> {
                 drop_tolerance,
             } => self.compute_threshold(a, *fill_level, *drop_tolerance),
             PcgPreconditioner::BlockJacobi
+            | PcgPreconditioner::SchurJacobi
             | PcgPreconditioner::AdditiveSchwarz
             | PcgPreconditioner::TwoLevelAdditiveSchwarz => {
                 self.computed = false;
