@@ -210,9 +210,11 @@ pub enum LinearSolverMethod {
     SuiteSparse,
     /// Legacy IC(0)-preconditioned conjugate gradients.
     IncompleteCholesky,
-    /// Sparse preconditioned CG with `LinearSolverOptions::pcg_preconditioner`.
+    /// Preconditioned CG with `LinearSolverOptions::pcg_preconditioner`.
     ///
-    /// Dense Hessian storage does not support this method.
+    /// With an explicit Hessian, this method is supported by sparse storage.
+    /// Matrix-free accumulators can also use it with diagonal or user-provided
+    /// preconditioning.
     Pcg,
 }
 

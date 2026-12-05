@@ -132,6 +132,7 @@ fn pcg_uses_configured_ic_variants() {
     let b = [1.0, -2.0, 3.0];
     let expected = dense_solve(&a, &b);
     let preconditioners = [
+        PcgPreconditioner::Diagonal,
         PcgPreconditioner::IncompleteCholesky { fill_level: 1 },
         PcgPreconditioner::ModifiedIncompleteCholesky,
         PcgPreconditioner::ThresholdIncompleteCholesky {

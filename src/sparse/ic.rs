@@ -112,7 +112,9 @@ impl<S: Real> IncompleteCholesky<S> {
             PcgPreconditioner::BlockJacobi
             | PcgPreconditioner::SchurJacobi
             | PcgPreconditioner::AdditiveSchwarz
-            | PcgPreconditioner::TwoLevelAdditiveSchwarz => {
+            | PcgPreconditioner::TwoLevelAdditiveSchwarz
+            | PcgPreconditioner::Diagonal
+            | PcgPreconditioner::UserProvided => {
                 self.computed = false;
                 false
             }

@@ -53,9 +53,14 @@ pub enum LineSearchMethod {
     GoldenSection,
 }
 
-/// Preconditioner used by [`LinearSolverMethod::Pcg`](crate::backend::LinearSolverMethod::Pcg).
+/// Preconditioner used by [`LinearSolverMethod::Pcg`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum PcgPreconditioner {
+    /// Diagonal (Jacobi) preconditioner, supported for sparse and matrix-free PCG.
+    Diagonal,
+    /// User-supplied inverse preconditioner implemented by the accumulation
+    /// function. This is available only for matrix-free optimizer PCG.
+    UserProvided,
     /// Incomplete Cholesky with configurable level of fill (`0` is IC(0)).
     IncompleteCholesky { fill_level: u32 },
     /// IC(0) with diagonal compensation for dropped fill contributions.

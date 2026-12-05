@@ -89,6 +89,14 @@ struct SparsePattern {
     block_counts: Option<Vec<usize>>,
 }
 
+struct PcgPreconditioners<'a, S: Real> {
+    matrix: &'a SparseMatrix<S>,
+    ic: &'a IncompleteCholesky<S>,
+    block_jacobi: &'a BlockJacobi<S>,
+    additive_schwarz: &'a mut AdditiveSchwarz<S>,
+    two_level_additive_schwarz: &'a mut TwoLevelAdditiveSchwarz<S>,
+}
+
 #[derive(Clone, Copy)]
 struct BlockLayout<'a> {
     sizes: Option<&'a [usize]>,
@@ -383,10 +391,13 @@ impl<S: Real> SparseLinearSolvers<S> {
         let preconditioner = self.pcg_preconditioner();
         if !Self::apply_pcg_preconditioner(
             &preconditioner,
-            &self.ic,
-            &self.block_jacobi,
-            &mut self.additive_schwarz,
-            &mut self.two_level_additive_schwarz,
+            &mut PcgPreconditioners {
+                matrix: &self.eliminated,
+                ic: &self.ic,
+                block_jacobi: &self.block_jacobi,
+                additive_schwarz: &mut self.additive_schwarz,
+                two_level_additive_schwarz: &mut self.two_level_additive_schwarz,
+            },
             &self.pcg_r,
             &mut self.pcg_z,
         ) {
@@ -413,10 +424,13 @@ impl<S: Real> SparseLinearSolvers<S> {
             }
             if !Self::apply_pcg_preconditioner(
                 &preconditioner,
-                &self.ic,
-                &self.block_jacobi,
-                &mut self.additive_schwarz,
-                &mut self.two_level_additive_schwarz,
+                &mut PcgPreconditioners {
+                    matrix: &self.eliminated,
+                    ic: &self.ic,
+                    block_jacobi: &self.block_jacobi,
+                    additive_schwarz: &mut self.additive_schwarz,
+                    two_level_additive_schwarz: &mut self.two_level_additive_schwarz,
+                },
                 &self.pcg_r,
                 &mut self.pcg_z,
             ) {
@@ -514,21 +528,32 @@ impl<S: Real> SparseLinearSolvers<S> {
 
     fn apply_pcg_preconditioner(
         preconditioner: &PcgPreconditioner,
-        ic: &IncompleteCholesky<S>,
-        block_jacobi: &BlockJacobi<S>,
-        additive_schwarz: &mut AdditiveSchwarz<S>,
-        two_level_additive_schwarz: &mut TwoLevelAdditiveSchwarz<S>,
+        preconditioners: &mut PcgPreconditioners<'_, S>,
         rhs: &[S],
         out: &mut [S],
     ) -> bool {
         match preconditioner {
-            PcgPreconditioner::BlockJacobi => block_jacobi.apply(rhs, out),
-            PcgPreconditioner::AdditiveSchwarz => additive_schwarz.apply(rhs, out),
-            PcgPreconditioner::TwoLevelAdditiveSchwarz => {
-                two_level_additive_schwarz.apply(rhs, out)
+            PcgPreconditioner::Diagonal => {
+                if preconditioners.matrix.nrows() != rhs.len() || out.len() != rhs.len() {
+                    return false;
+                }
+                for (i, (rhs, out)) in rhs.iter().zip(out.iter_mut()).enumerate() {
+                    let diagonal = preconditioners.matrix.coeff(i, i);
+                    if diagonal <= S::zero() || !diagonal.is_finite() {
+                        return false;
+                    }
+                    *out = *rhs / diagonal;
+                }
+                true
             }
-            _ if ic.is_computed() && ic.dims() == rhs.len() => {
-                ic.apply(rhs, out);
+            PcgPreconditioner::UserProvided => false,
+            PcgPreconditioner::BlockJacobi => preconditioners.block_jacobi.apply(rhs, out),
+            PcgPreconditioner::AdditiveSchwarz => preconditioners.additive_schwarz.apply(rhs, out),
+            PcgPreconditioner::TwoLevelAdditiveSchwarz => {
+                preconditioners.two_level_additive_schwarz.apply(rhs, out)
+            }
+            _ if preconditioners.ic.is_computed() && preconditioners.ic.dims() == rhs.len() => {
+                preconditioners.ic.apply(rhs, out);
                 true
             }
             _ => false,
@@ -734,6 +759,7 @@ impl<S: Real> SparseLinearSolvers<S> {
         }
         self.computed = if self.uses_pcg() {
             match self.pcg_preconditioner() {
+                PcgPreconditioner::Diagonal => true,
                 PcgPreconditioner::BlockJacobi => self
                     .block_jacobi
                     .compute(&self.eliminated, &self.pcg_block_sizes),
