@@ -32,9 +32,47 @@ use crate::summary::Summary;
 /// The Hessian parameter defaults to the dense backend matrix, so existing
 /// closures compile unchanged; sparse and block accumulations name their
 /// storage type explicitly.
+///
+/// Implement this trait directly to provide matrix-free Hessian-vector
+/// products. Return `true` from [`AccumulationFn::has_hessian_vector`] and
+/// implement [`AccumulationFn::hessian_vector`]. Matrix-free LM with PCG also
+/// requires [`AccumulationFn::hessian_diagonal`]; it can use either a diagonal
+/// preconditioner or [`crate::options::PcgPreconditioner::UserProvided`].
 pub trait AccumulationFn<S: Real, D: Dim, H: HessianStorage<S> = Matrix<S, D>> {
     /// Evaluate the cost at `x` and, when requested, the gradient and Hessian.
     fn eval(&self, x: &[S], grad: Option<&mut Vector<S, D>>, h: Option<&mut H>) -> Cost;
+
+    /// Whether this accumulator can apply its Hessian approximation without
+    /// materializing it. Matrix-free execution is used only by algorithms that
+    /// support Hessian-vector products.
+    fn has_hessian_vector(&self) -> bool {
+        false
+    }
+
+    /// Compute the Hessian approximation times `vector` at `x`.
+    ///
+    /// Return `false` when this accumulator does not provide Hessian-vector
+    /// products or cannot compute this product.
+    fn hessian_vector(&self, _x: &[S], _vector: &[S], _out: &mut [S]) -> bool {
+        false
+    }
+
+    /// Write the diagonal of the Hessian approximation at `x` into `out`.
+    ///
+    /// Matrix-free Levenberg-Marquardt requires this for damping and scaling.
+    fn hessian_diagonal(&self, _x: &[S], _out: &mut [S]) -> bool {
+        false
+    }
+
+    /// Apply a user-provided symmetric positive-definite inverse
+    /// preconditioner for the active linear system to `rhs`.
+    ///
+    /// The callback is used by matrix-free PCG when
+    /// [`crate::options::PcgPreconditioner::UserProvided`] is selected. For LM,
+    /// `rhs` and `out` are in the scaled, damped linear-system coordinates.
+    fn apply_preconditioner(&self, _x: &[S], _rhs: &[S], _out: &mut [S]) -> bool {
+        false
+    }
 
     /// Whether this accumulator uses numerical differentiation.
     fn uses_numerical_diff(&self) -> bool {
@@ -57,6 +95,27 @@ where
 /// A computed step together with its predicted error reduction.
 pub(crate) type Step<S, D> = (Vector<S, D>, f64);
 
+pub(crate) type OperatorApply<'a, S> = dyn FnMut(&[S], &mut [S]) -> bool + 'a;
+
+#[derive(Clone, Debug)]
+pub(crate) struct PcgWorkspace<S> {
+    residual: Vec<S>,
+    preconditioned: Vec<S>,
+    direction: Vec<S>,
+    product: Vec<S>,
+}
+
+impl<S> Default for PcgWorkspace<S> {
+    fn default() -> Self {
+        Self {
+            residual: Vec::new(),
+            preconditioned: Vec::new(),
+            direction: Vec::new(),
+            product: Vec::new(),
+        }
+    }
+}
+
 /// Algorithm-specific step logic (LM damping, GN, trust region, ...).
 pub(crate) trait Algorithm<P: Params, H: HessianStorage<P::Scalar>> {
     /// Initialize per-problem state.
@@ -65,6 +124,27 @@ pub(crate) trait Algorithm<P: Params, H: HessianStorage<P::Scalar>> {
     /// Whether the optimizer needs the Hessian approximation.
     fn needs_hessian(&self) -> bool {
         true
+    }
+
+    /// Whether this algorithm can solve using Hessian-vector products.
+    fn supports_hessian_vector(&self, _options: &Options) -> bool {
+        false
+    }
+
+    /// Whether this algorithm needs the Hessian diagonal in matrix-free mode.
+    fn needs_hessian_diagonal(&self) -> bool {
+        false
+    }
+
+    /// Solve using a Hessian-vector operator instead of stored Hessian data.
+    fn solve_hessian_vector(
+        &mut self,
+        _grad: &Vector<P::Scalar, P::Dim>,
+        _apply_hessian: &mut OperatorApply<'_, P::Scalar>,
+        _diagonal: Option<&[P::Scalar]>,
+        _apply_preconditioner: &mut OperatorApply<'_, P::Scalar>,
+    ) -> Option<Step<P::Scalar, P::Dim>> {
+        None
     }
 
     /// Number of reduced (head) parameters for the Schur solve.
@@ -109,6 +189,9 @@ pub(crate) trait Algorithm<P: Params, H: HessianStorage<P::Scalar>> {
     /// Store the final (un-damped) system for covariance export.
     fn save_final_system(&mut self, _h: &H, _cost: Cost) {}
 
+    /// Clear the saved system when no explicit Hessian exists.
+    fn clear_final_system(&mut self) {}
+
     /// Covariance approximation from the final system, if available.
     fn covariance(&self, _options: &CovarianceOptions) -> Option<FinalCovariance> {
         None
@@ -130,6 +213,102 @@ fn normalize_cost(cost: &mut Cost, scaling: &crate::options::CostScaling) {
 
 fn to_f64<S: Real>(v: S) -> f64 {
     v.to_f64().expect("scalar fits in f64")
+}
+
+pub(crate) fn solve_pcg_operator<S: Real>(
+    rhs: &[S],
+    out: &mut [S],
+    tolerance: f64,
+    max_iters: usize,
+    workspace: &mut PcgWorkspace<S>,
+    apply: &mut OperatorApply<'_, S>,
+    apply_preconditioner: &mut OperatorApply<'_, S>,
+) -> bool {
+    if rhs.len() != out.len() || !tolerance.is_finite() || tolerance < 0.0 {
+        return false;
+    }
+    out.fill(S::zero());
+    let rhs_norm2 = rhs
+        .iter()
+        .fold(S::zero(), |sum, value| sum + *value * *value);
+    if rhs_norm2 == S::zero() {
+        return true;
+    }
+    let Some(tolerance) = S::from_f64(tolerance) else {
+        return false;
+    };
+    let stop = tolerance * tolerance * rhs_norm2;
+    workspace.residual.clear();
+    workspace.residual.extend_from_slice(rhs);
+    workspace.preconditioned.resize(rhs.len(), S::zero());
+    workspace.direction.resize(rhs.len(), S::zero());
+    workspace.product.resize(rhs.len(), S::zero());
+
+    if !apply_preconditioner(&workspace.residual, &mut workspace.preconditioned) {
+        return false;
+    }
+    workspace
+        .direction
+        .copy_from_slice(&workspace.preconditioned);
+    let mut rz = workspace
+        .residual
+        .iter()
+        .zip(workspace.preconditioned.iter())
+        .fold(S::zero(), |sum, (r, z)| sum + *r * *z);
+    if !rz.is_finite() || rz <= S::zero() {
+        return false;
+    }
+
+    for _ in 0..max_iters {
+        if !apply(&workspace.direction, &mut workspace.product) {
+            return false;
+        }
+        let pap = workspace
+            .direction
+            .iter()
+            .zip(workspace.product.iter())
+            .fold(S::zero(), |sum, (p, ap)| sum + *p * *ap);
+        if !pap.is_finite() || pap <= S::zero() {
+            return false;
+        }
+        let alpha = rz / pap;
+        for ((x, p), (r, ap)) in out
+            .iter_mut()
+            .zip(workspace.direction.iter())
+            .zip(workspace.residual.iter_mut().zip(workspace.product.iter()))
+        {
+            *x += alpha * *p;
+            *r -= alpha * *ap;
+        }
+        let residual_norm2 = workspace
+            .residual
+            .iter()
+            .fold(S::zero(), |sum, value| sum + *value * *value);
+        if residual_norm2 <= stop {
+            return true;
+        }
+        if !apply_preconditioner(&workspace.residual, &mut workspace.preconditioned) {
+            return false;
+        }
+        let rz_new = workspace
+            .residual
+            .iter()
+            .zip(workspace.preconditioned.iter())
+            .fold(S::zero(), |sum, (r, z)| sum + *r * *z);
+        if !rz_new.is_finite() || rz_new <= S::zero() {
+            return false;
+        }
+        let beta = rz_new / rz;
+        for (p, z) in workspace
+            .direction
+            .iter_mut()
+            .zip(workspace.preconditioned.iter())
+        {
+            *p = *z + beta * *p;
+        }
+        rz = rz_new;
+    }
+    false
 }
 
 fn notify_step(options: &Options, dx: &[f32], is_rollback: bool) -> bool {
@@ -156,10 +335,22 @@ where
         return sum;
     }
 
+    let has_hessian_vector = f.has_hessian_vector();
+    let supports_hessian_vector = algo.supports_hessian_vector(options);
+    if has_hessian_vector && algo.needs_hessian() && !supports_hessian_vector {
+        log::error!("the selected optimizer does not support matrix-free Hessian products");
+        sum.stop_reason = StopReason::SolverFailed;
+        return sum;
+    }
+    let matrix_free = has_hessian_vector && supports_hessian_vector && algo.needs_hessian();
     let mut grad = zeros_vector::<P::Scalar, P::Dim>(dims);
-    let mut h = match algo.hessian_prototype() {
-        Some(prototype) => H::zeros_like(prototype, dims),
-        None => H::zeros(dims),
+    let mut h = if matrix_free {
+        None
+    } else {
+        Some(match algo.hessian_prototype() {
+            Some(prototype) => H::zeros_like(prototype, dims),
+            None => H::zeros(dims),
+        })
     };
     algo.reset(dims);
 
@@ -210,15 +401,20 @@ where
     let max_iters = options.stop.max_iters as usize;
     let mut reason = StopReason::None;
     let mut h_diag = zeros_vector::<P::Scalar, P::Dim>(dims);
+    let mut operator_diagonal = (matrix_free
+        && (algo.needs_hessian_diagonal() || options.hessian.check_min_h_diag > 0.0))
+        .then(|| zeros_vector::<P::Scalar, P::Dim>(dims));
     let mut active: Vec<usize> = Vec::new();
 
     for _iter in 0..max_iters {
         let iter = sum.num_iters;
         // --- Build the linear system at the current parameters ---------------
         DenseVector::set_zero(&mut grad);
-        h.set_zero();
-        let mut build = if algo.needs_hessian() {
-            f.eval(P::as_slice(x), Some(&mut grad), Some(&mut h))
+        if let Some(h) = h.as_mut() {
+            h.set_zero();
+        }
+        let mut build = if algo.needs_hessian() && !matrix_free {
+            f.eval(P::as_slice(x), Some(&mut grad), h.as_mut())
         } else {
             f.eval(P::as_slice(x), Some(&mut grad), None)
         };
@@ -230,7 +426,21 @@ where
         }
         if !build.cost.is_finite()
             || !all_finite(DenseVector::as_slice(&grad))
-            || !h.is_all_finite()
+            || h.as_ref().is_some_and(|h| !h.is_all_finite())
+        {
+            reason = StopReason::SystemHasNanOrInf;
+            break;
+        }
+        if let Some(diagonal) = operator_diagonal.as_mut()
+            && !f.hessian_diagonal(P::as_slice(x), DenseVector::as_mut_slice(diagonal))
+        {
+            log::error!("matrix-free optimization requires a Hessian diagonal");
+            reason = StopReason::SolverFailed;
+            break;
+        }
+        if operator_diagonal
+            .as_ref()
+            .is_some_and(|diagonal| !all_finite(DenseVector::as_slice(diagonal)))
         {
             reason = StopReason::SystemHasNanOrInf;
             break;
@@ -248,7 +458,15 @@ where
         }
         // Reject systems whose Hessian diagonal is numerically zero.
         if options.hessian.check_min_h_diag > 0.0 && algo.needs_hessian() {
-            h.diagonal_into(DenseVector::as_mut_slice(&mut h_diag));
+            if let Some(h) = h.as_ref() {
+                h.diagonal_into(DenseVector::as_mut_slice(&mut h_diag));
+            } else if let Some(diagonal) = operator_diagonal.as_ref() {
+                h_diag.copy_from(diagonal);
+            } else if !f.hessian_diagonal(P::as_slice(x), DenseVector::as_mut_slice(&mut h_diag)) {
+                log::error!("Hessian diagonal check requested but no diagonal is available");
+                reason = StopReason::SolverFailed;
+                break;
+            }
             let threshold =
                 P::Scalar::from_f64(options.hessian.check_min_h_diag as f64).expect("fits");
             if DenseVector::as_slice(&h_diag)
@@ -291,7 +509,16 @@ where
                 grad.set_at(idx, P::Scalar::zero());
             }
         }
-        h.apply_fixed_indices(masked);
+        if let Some(h) = h.as_mut() {
+            h.apply_fixed_indices(masked);
+        }
+        if let Some(diagonal) = operator_diagonal.as_mut() {
+            for &idx in masked {
+                if idx < dims {
+                    diagonal.set_at(idx, P::Scalar::one());
+                }
+            }
+        }
 
         // --- First-order stopping criteria ----------------------------------
         let grad_norm2 = to_f64(DenseVector::norm2(&grad));
@@ -310,8 +537,43 @@ where
         }
 
         // --- Solve for the step ---------------------------------------------
-        algo.precondition(&mut grad, &mut h);
-        let Some((mut dx, predicted)) = algo.solve(&grad, &h) else {
+        let step = if let Some(h) = h.as_mut() {
+            algo.precondition(&mut grad, h);
+            algo.solve(&grad, h)
+        } else {
+            let values = P::as_slice(x);
+            let mut apply_hessian = |vector: &[P::Scalar], out: &mut [P::Scalar]| {
+                out.fill(P::Scalar::zero());
+                if !f.hessian_vector(values, vector, out) {
+                    return false;
+                }
+                for &idx in masked {
+                    if idx < out.len() {
+                        out[idx] = P::Scalar::zero();
+                    }
+                }
+                all_finite(out)
+            };
+            let mut apply_preconditioner = |rhs: &[P::Scalar], out: &mut [P::Scalar]| {
+                out.fill(P::Scalar::zero());
+                if !f.apply_preconditioner(values, rhs, out) {
+                    return false;
+                }
+                for &idx in masked {
+                    if idx < out.len() {
+                        out[idx] = P::Scalar::zero();
+                    }
+                }
+                all_finite(out)
+            };
+            algo.solve_hessian_vector(
+                &grad,
+                &mut apply_hessian,
+                operator_diagonal.as_ref().map(DenseVector::as_slice),
+                &mut apply_preconditioner,
+            )
+        };
+        let Some((mut dx, predicted)) = step else {
             if options.log.print_failure {
                 log::error!(
                     "❌ #{}: failed to solve the linear system\n  solver: {}\n  grad = {:?}\n  H = {:?}",
@@ -516,7 +778,14 @@ where
 
     // Store the final system so that covariance is available to optimizer
     // objects even when no export was requested.
-    if algo.needs_hessian() {
+    if matrix_free {
+        algo.clear_final_system();
+        if options.exp.final_cov {
+            log::warn!(
+                "matrix-free optimization cannot export covariance without an explicit Hessian"
+            );
+        }
+    } else if algo.needs_hessian() {
         let mut final_h = match algo.hessian_prototype() {
             Some(prototype) => H::zeros_like(prototype, dims),
             None => H::zeros(dims),

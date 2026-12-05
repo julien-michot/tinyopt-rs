@@ -10,7 +10,9 @@
 use std::collections::HashMap;
 use std::marker::PhantomData;
 
-use crate::backend::{DenseMatrix, DenseVector, Dynamic, Matrix, zeros_matrix, zeros_vector};
+use crate::backend::{
+    DenseMatrix, DenseVector, Dynamic, LinearSolverMethod, Matrix, zeros_matrix, zeros_vector,
+};
 use crate::block_tridiag::BlockMutN;
 use crate::cost::Cost;
 use crate::covariance::{CovarianceOptions, FinalCovariance};
@@ -1129,6 +1131,7 @@ fn accumulate_eliminated_schur<S: Real>(
 #[derive(Clone, Debug)]
 pub struct BlockSparseLdlt<T: BlockTypes, S: Real = f64> {
     num_reduced: usize,
+    options: Option<LinearSolverOptions>,
     analyzed: bool,
     computed: bool,
     reduced_types: usize,
@@ -1160,6 +1163,7 @@ impl<T: BlockTypes, S: Real> BlockSparseLdlt<T, S> {
     pub fn new() -> Self {
         Self {
             num_reduced: 0,
+            options: None,
             analyzed: false,
             computed: false,
             reduced_types: 0,
@@ -1184,6 +1188,16 @@ impl<T: BlockTypes, S: Real> BlockSparseLdlt<T, S> {
     /// The analysis is skipped when the block pattern and split are unchanged,
     /// so the optimizer only pays for it on the first evaluation.
     pub fn analyze(&mut self, h: &BlockSparseMat<T, S>, num_reduced: usize) -> bool {
+        self.analyze_with_options(h, num_reduced, &LinearSolverOptions::default())
+    }
+
+    /// Analyze the block structure with the requested linear solver options.
+    pub fn analyze_with_options(
+        &mut self,
+        h: &BlockSparseMat<T, S>,
+        num_reduced: usize,
+        options: &LinearSolverOptions,
+    ) -> bool {
         if h.nrows() != h.ncols() || h.dims() == 0 || num_reduced >= h.dims() {
             self.analyzed = false;
             self.pattern = None;
@@ -1206,11 +1220,13 @@ impl<T: BlockTypes, S: Real> BlockSparseLdlt<T, S> {
             && self.num_reduced == num_reduced
             && self.reduced_types == reduced_types
             && self.pattern.as_ref() == Some(&fingerprint)
+            && self.options.as_ref() == Some(options)
         {
             return true;
         }
 
         self.num_reduced = num_reduced;
+        self.options = Some(options.clone());
         self.reduced_types = reduced_types;
         // Keep the Schur buffer for reuse; `compute` overwrites it entirely.
         self.computed = false;
@@ -1233,12 +1249,26 @@ impl<T: BlockTypes, S: Real> BlockSparseLdlt<T, S> {
             })
         });
         self.analyzed = true;
-        if num_reduced == 0 || !independent {
+        let iterative = matches!(
+            options.method,
+            LinearSolverMethod::IncompleteCholesky | LinearSolverMethod::Pcg
+        );
+        if num_reduced == 0 || !independent || iterative {
             // Fallback: scalar sparse Schur (handles coupling and nr == 0).
             self.fallback_sparse = h.to_sparse();
-            let mut solver = SparseLinearSolvers::new(LinearSolverOptions::default());
-            let ok = solver.analyze(&self.fallback_sparse, num_reduced);
+            let mut solver = SparseLinearSolvers::new(options.clone());
+            let block_sizes: Vec<usize> = T::SIZES
+                .iter()
+                .zip(h.block_counts())
+                .flat_map(|(&size, &count)| core::iter::repeat_n(size, count))
+                .collect();
+            let ok =
+                solver.analyze_with_block_sizes(&self.fallback_sparse, num_reduced, &block_sizes);
             self.fallback = if ok { Some(solver) } else { None };
+            self.analyzed = ok;
+            if !ok {
+                self.pattern = None;
+            }
             return ok;
         }
 
@@ -1729,13 +1759,15 @@ impl<T: BlockTypes, S: Real> HessianStorage<S> for BlockSparseMat<T, S> {
 
     fn solve_into(
         &self,
-        _options: &LinearSolverOptions,
+        options: &LinearSolverOptions,
         rhs: &[S],
         num_reduced: usize,
         out: &mut [S],
         cache: &mut BlockSparseLdlt<T, S>,
     ) -> bool {
-        cache.analyze(self, num_reduced) && cache.compute(self) && cache.solve_into(self, rhs, out)
+        cache.analyze_with_options(self, num_reduced, options)
+            && cache.compute(self)
+            && cache.solve_into(self, rhs, out)
     }
 
     fn to_dense(&self) -> Matrix<S, Dynamic> {
@@ -1823,7 +1855,14 @@ impl<S: Real> HessianStorage<S> for BlockSparseMatX<S> {
         out: &mut [S],
         cache: &mut crate::sparse::SparseSolverCache<S>,
     ) -> bool {
-        cache.solve_into(&self.sparse, options, rhs, num_reduced, out)
+        cache.solve_into_with_block_layout(
+            &self.sparse,
+            options,
+            rhs,
+            num_reduced,
+            (&self.block_sizes, &self.block_counts),
+            out,
+        )
     }
 
     fn to_dense(&self) -> Matrix<S, Dynamic> {

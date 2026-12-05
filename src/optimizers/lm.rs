@@ -3,7 +3,7 @@
 
 //! Levenberg-Marquardt optimizer.
 
-use num_traits::{FromPrimitive, One, ToPrimitive};
+use num_traits::{Float, FromPrimitive, One, ToPrimitive, Zero};
 
 use crate::backend::{DenseVector, Matrix, Vector, zeros_vector};
 use crate::cost::Cost;
@@ -11,8 +11,11 @@ use crate::covariance::{CovarianceOptions, FinalCovariance};
 use crate::hessian::HessianStorage;
 use crate::optimizers::fixed::FixedSet;
 use crate::optimizers::impl_fixed_api;
-use crate::optimizers::optimizer::{AccumulationFn, Algorithm, Step, neg_solve, run};
-use crate::options::Options;
+use crate::optimizers::optimizer::{
+    AccumulationFn, Algorithm, OperatorApply, PcgWorkspace, Step, neg_solve, run,
+    solve_pcg_operator,
+};
+use crate::options::{Options, PcgPreconditioner};
 use crate::params::Params;
 use crate::summary::Summary;
 
@@ -42,6 +45,12 @@ struct State<P: Params> {
     bad_factor: f64,
     scaling: Vector<P::Scalar, P::Dim>,
     diag: Vector<P::Scalar, P::Dim>,
+    scaled_gradient: Vector<P::Scalar, P::Dim>,
+    pcg_rhs: Vector<P::Scalar, P::Dim>,
+    pcg_solution: Vector<P::Scalar, P::Dim>,
+    pcg: PcgWorkspace<P::Scalar>,
+    pcg_raw_direction: Vec<P::Scalar>,
+    pcg_raw_product: Vec<P::Scalar>,
 }
 
 impl<P: Params, H: HessianStorage<P::Scalar>> Optimizer<P, H> {
@@ -116,7 +125,138 @@ impl<P: Params, H: HessianStorage<P::Scalar>> Algorithm<P, H> for Optimizer<P, H
             bad_factor: self.options.lm.bad_factor as f64,
             scaling: zeros_vector::<P::Scalar, P::Dim>(dims),
             diag: zeros_vector::<P::Scalar, P::Dim>(dims),
+            scaled_gradient: zeros_vector::<P::Scalar, P::Dim>(dims),
+            pcg_rhs: zeros_vector::<P::Scalar, P::Dim>(dims),
+            pcg_solution: zeros_vector::<P::Scalar, P::Dim>(dims),
+            pcg: PcgWorkspace::default(),
+            pcg_raw_direction: Vec::new(),
+            pcg_raw_product: Vec::new(),
         });
+    }
+
+    fn supports_hessian_vector(&self, options: &Options) -> bool {
+        options.linear.method == crate::backend::LinearSolverMethod::Pcg
+    }
+
+    fn needs_hessian_diagonal(&self) -> bool {
+        true
+    }
+
+    fn solve_hessian_vector(
+        &mut self,
+        grad: &Vector<P::Scalar, P::Dim>,
+        apply_hessian: &mut OperatorApply<'_, P::Scalar>,
+        diagonal: Option<&[P::Scalar]>,
+        apply_preconditioner: &mut OperatorApply<'_, P::Scalar>,
+    ) -> Option<Step<P::Scalar, P::Dim>> {
+        let state = self.state.as_mut().expect("reset() must be called first");
+        let diagonal = diagonal?;
+        let n = grad.len();
+        if diagonal.len() != n {
+            return None;
+        }
+        if !matches!(
+            &self.options.linear.pcg_preconditioner,
+            PcgPreconditioner::Diagonal | PcgPreconditioner::UserProvided
+        ) {
+            log::error!("matrix-free PCG supports only Diagonal or UserProvided preconditioning");
+            return None;
+        }
+
+        for (i, &diagonal_value) in diagonal.iter().enumerate() {
+            let d = diagonal_value.to_f64()?;
+            if !d.is_finite() {
+                return None;
+            }
+            let scale = if self.options.lm.jacobi_scaling {
+                P::Scalar::from_f64(1.0 / d.clamp(1e-6, 1e32).sqrt())?
+            } else {
+                P::Scalar::one()
+            };
+            state.scaling.set_at(i, scale);
+            state.diag.set_at(i, diagonal_value * scale * scale);
+        }
+
+        let State {
+            scaling,
+            diag: state_diagonal,
+            scaled_gradient,
+            pcg_rhs,
+            pcg_solution,
+            lambda,
+            pcg,
+            pcg_raw_direction,
+            pcg_raw_product,
+            ..
+        } = state;
+        let scaling = DenseVector::as_slice(scaling);
+        let system_diagonal = DenseVector::as_slice(state_diagonal);
+        pcg_raw_direction.resize(n, P::Scalar::zero());
+        pcg_raw_product.resize(n, P::Scalar::zero());
+        let mut apply_system = |vector: &[P::Scalar], out: &mut [P::Scalar]| {
+            for i in 0..n {
+                pcg_raw_direction[i] = scaling[i] * vector[i];
+            }
+            if !apply_hessian(pcg_raw_direction, pcg_raw_product) {
+                return false;
+            }
+            for i in 0..n {
+                let damping = P::Scalar::from_f64(*lambda).expect("damping fits");
+                out[i] = scaling[i] * pcg_raw_product[i] + damping * system_diagonal[i] * vector[i];
+            }
+            true
+        };
+        let mut apply_system_preconditioner = |rhs: &[P::Scalar], out: &mut [P::Scalar]| match &self
+            .options
+            .linear
+            .pcg_preconditioner
+        {
+            PcgPreconditioner::Diagonal => {
+                for i in 0..n {
+                    let damping = P::Scalar::from_f64(*lambda).expect("damping fits");
+                    let d = system_diagonal[i] * (P::Scalar::one() + damping);
+                    if !d.is_finite() || d <= P::Scalar::zero() {
+                        return false;
+                    }
+                    out[i] = rhs[i] / d;
+                }
+                true
+            }
+            PcgPreconditioner::UserProvided => apply_preconditioner(rhs, out),
+            _ => false,
+        };
+
+        for (i, scale) in scaling.iter().copied().enumerate() {
+            scaled_gradient.set_at(i, grad.at(i) * scale);
+        }
+        pcg_rhs.copy_from(scaled_gradient);
+        DenseVector::scale(pcg_rhs, -P::Scalar::one());
+        DenseVector::set_zero(pcg_solution);
+        let solved = solve_pcg_operator(
+            DenseVector::as_slice(pcg_rhs),
+            DenseVector::as_mut_slice(pcg_solution),
+            self.options.linear.pcg_tolerance,
+            self.options.linear.pcg_max_iters as usize,
+            pcg,
+            &mut apply_system,
+            &mut apply_system_preconditioner,
+        );
+        if !solved {
+            log::error!("matrix-free PCG failed to converge");
+            return None;
+        }
+
+        let mut g_dot_dx = 0.0;
+        let mut damping_term = 0.0;
+        let mut step = pcg_solution.clone();
+        for i in 0..n {
+            let y = step.at(i);
+            g_dot_dx += scaled_gradient.at(i).to_f64()? * y.to_f64()?;
+            damping_term += system_diagonal[i].to_f64()? * y.to_f64()?.powi(2);
+            step.set_at(i, y * scaling[i]);
+        }
+        let predicted = 0.5 * (-g_dot_dx + *lambda * damping_term);
+        Some((step, predicted.max(0.0)))
     }
 
     fn set_num_reduced(&mut self, num_reduced: usize) {
@@ -263,6 +403,10 @@ impl<P: Params, H: HessianStorage<P::Scalar>> Algorithm<P, H> for Optimizer<P, H
     fn save_final_system(&mut self, h: &H, cost: Cost) {
         self.final_h = Some(h.clone());
         self.final_cost = cost;
+    }
+
+    fn clear_final_system(&mut self) {
+        self.final_h = None;
     }
 
     fn covariance(&self, options: &CovarianceOptions) -> Option<FinalCovariance> {

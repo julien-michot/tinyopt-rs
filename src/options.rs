@@ -53,8 +53,49 @@ pub enum LineSearchMethod {
     GoldenSection,
 }
 
+/// Preconditioner used by [`LinearSolverMethod::Pcg`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum PcgPreconditioner {
+    /// Diagonal (Jacobi) preconditioner, supported for sparse and matrix-free PCG.
+    Diagonal,
+    /// User-supplied inverse preconditioner implemented by the accumulation
+    /// function. This is available only for matrix-free optimizer PCG.
+    UserProvided,
+    /// Incomplete Cholesky with configurable level of fill (`0` is IC(0)).
+    IncompleteCholesky { fill_level: u32 },
+    /// IC(0) with diagonal compensation for dropped fill contributions.
+    ModifiedIncompleteCholesky,
+    /// Threshold IC with bounded symbolic fill and relative factor dropping.
+    ThresholdIncompleteCholesky {
+        fill_level: u32,
+        drop_tolerance: f64,
+    },
+    /// Independent dense Cholesky factors over the existing block layout.
+    BlockJacobi,
+    /// Block-Jacobi preconditioner for the reduced Schur complement.
+    ///
+    /// Requires a nonempty reduced block and block-layout metadata.
+    SchurJacobi,
+    /// One-hop symmetric additive Schwarz over the block adjacency graph.
+    ///
+    /// Requires block-layout metadata; local Cholesky corrections are summed
+    /// to keep the preconditioner symmetric for PCG.
+    AdditiveSchwarz,
+    /// Two-level additive Schwarz with a block-aggregated coarse correction.
+    ///
+    /// Requires at least one connected neighboring block pair with matching
+    /// block sizes, in addition to block-layout metadata.
+    TwoLevelAdditiveSchwarz,
+}
+
+impl Default for PcgPreconditioner {
+    fn default() -> Self {
+        Self::IncompleteCholesky { fill_level: 0 }
+    }
+}
+
 /// Linear solver configuration.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LinearSolverOptions {
     /// Dense factorization to use (LDLT is the default, as in C++).
     pub method: LinearSolverMethod,
@@ -68,11 +109,12 @@ pub struct LinearSolverOptions {
     pub ordering: Ordering,
     /// Initial shift applied when a factorization needs regularization.
     pub initial_shift: f64,
-    /// Relative residual tolerance of the preconditioned CG solver
-    /// (`IncompleteCholesky` method).
+    /// Relative residual tolerance of preconditioned conjugate gradients.
     pub pcg_tolerance: f64,
     /// Maximum number of preconditioned CG iterations.
     pub pcg_max_iters: u32,
+    /// Preconditioner used by `LinearSolverMethod::Pcg`.
+    pub pcg_preconditioner: PcgPreconditioner,
 }
 
 impl Default for LinearSolverOptions {
@@ -86,6 +128,7 @@ impl Default for LinearSolverOptions {
             initial_shift: 1e-3,
             pcg_tolerance: 1e-8,
             pcg_max_iters: 1000,
+            pcg_preconditioner: PcgPreconditioner::default(),
         }
     }
 }

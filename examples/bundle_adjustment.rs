@@ -1,15 +1,17 @@
 // Copyright 2026 Julien Michot.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Toy bundle adjustment with a scalar sparse Hessian and a Schur reduced block.
+//! Toy bundle adjustment with a block-sparse Hessian and a Schur reduced block.
 //!
 //! Mirrors `examples/cpp/bundle_adjustment.cpp`: two cameras (6 parameters each)
 //! are the reduced head block and three landmarks (3 parameters each) are the
 //! eliminated block.
 
-use tinyopt::backend::{DenseVector, Dynamic, Vector};
-use tinyopt::sparse::SparseMat;
-use tinyopt::{Cost, Options, Params, Solver, optimize_sparse};
+use tinyopt::backend::{DenseVector, Dynamic, LinearSolverMethod, Vector};
+use tinyopt::block_sparse::BlockSparseMatX;
+use tinyopt::options::PcgPreconditioner;
+use tinyopt::sparse::SparseMatrix;
+use tinyopt::{Cost, Options, Params, Solver};
 
 type Vx = Vector<f64, Dynamic>;
 
@@ -83,10 +85,11 @@ fn truth() -> Scene {
     s
 }
 
-fn accumulate(x: &[f64], grad: Option<&mut Vx>, h: Option<&mut SparseMat>) -> Cost {
+fn accumulate(x: &[f64], grad: Option<&mut Vx>, h: Option<&mut BlockSparseMatX<f64>>) -> Cost {
     let mut cost = 0.0;
     let mut g = grad;
     let mut h = h;
+    let mut triplets = Vec::new();
 
     let mut add_row = |row: &[(usize, f64)], rhs: f64, cost: &mut f64| {
         let mut value = 0.0;
@@ -100,10 +103,10 @@ fn accumulate(x: &[f64], grad: Option<&mut Vx>, h: Option<&mut SparseMat>) -> Co
                 g.set_at(i, g.at(i) + j * r);
             }
         }
-        if let Some(h) = h.as_mut() {
+        if h.is_some() {
             for &(i, ji) in row {
                 for &(k, jk) in row {
-                    *h.coeff_ref(i, k) += ji * jk;
+                    triplets.push((i, k, ji * jk));
                 }
             }
         }
@@ -130,6 +133,14 @@ fn accumulate(x: &[f64], grad: Option<&mut Vx>, h: Option<&mut SparseMat>) -> Co
         }
     }
 
+    if let Some(h) = h.as_mut() {
+        **h = BlockSparseMatX::from_parts(
+            SparseMatrix::from_triplets(DIMS, DIMS, &triplets),
+            vec![CAM, POINT],
+            vec![NCAM, NPOINT],
+        );
+    }
+
     Cost::with_num_residuals(
         cost,
         (NCAM * CAM + NPOINT * POINT + NCAM * NPOINT * 2) as i32,
@@ -139,9 +150,13 @@ fn accumulate(x: &[f64], grad: Option<&mut Vx>, h: Option<&mut SparseMat>) -> Co
 fn main() {
     let mut scene = Scene::new();
     let mut options = Options::new(Solver::GaussNewton);
+    options.linear.method = LinearSolverMethod::Pcg;
+    options.linear.pcg_preconditioner = PcgPreconditioner::SchurJacobi;
     options.log.enable = false;
 
-    let summary = optimize_sparse(&mut scene, accumulate, &options);
+    let mut optimizer =
+        tinyopt::optimizers::gn::Optimizer::<Scene, BlockSparseMatX<f64>>::new(options);
+    let summary = optimizer.optimize(&mut scene, accumulate);
     let truth = truth();
     let max_error = scene
         .values

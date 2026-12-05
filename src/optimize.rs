@@ -253,8 +253,9 @@ where
 
 /// Optimize `x` in place with the solver selected by `options`.
 ///
-/// The accumulation function may compute the cost only, the cost and gradient,
-/// or the cost, gradient and Hessian; the optimizer requests what it needs.
+/// Existing closures may accumulate a cost, gradient, and explicit Hessian.
+/// Implement [`AccumulationFn`] directly to provide matrix-free Hessian-vector
+/// products for LM with PCG or Steihaug-Toint instead.
 pub fn optimize<P, F>(x: &mut P, f: F, options: &Options) -> Summary
 where
     P: Params,

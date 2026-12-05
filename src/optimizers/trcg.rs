@@ -16,7 +16,7 @@ use crate::covariance::{CovarianceOptions, FinalCovariance};
 use crate::hessian::HessianStorage;
 use crate::optimizers::fixed::FixedSet;
 use crate::optimizers::impl_fixed_api;
-use crate::optimizers::optimizer::{AccumulationFn, Algorithm, Step, run};
+use crate::optimizers::optimizer::{AccumulationFn, Algorithm, OperatorApply, Step, run};
 use crate::options::Options;
 use crate::params::Params;
 use crate::real::Real;
@@ -110,6 +110,133 @@ fn boundary_step<S: Real>(direction: &[S], conjugate: &[S], radius: f64) -> f64 
     ((-b + discriminant.sqrt()) / (2.0 * a)).clamp(0.0, f64::MAX)
 }
 
+fn solve_with_operator<P: Params>(
+    options: &Options,
+    state: &mut State<P>,
+    grad: &Vector<P::Scalar, P::Dim>,
+    apply: &mut OperatorApply<'_, P::Scalar>,
+) -> Option<Step<P::Scalar, P::Dim>> {
+    let n = grad.len();
+    let gradient_norm2 = dot(DenseVector::as_slice(grad), DenseVector::as_slice(grad));
+    if !gradient_norm2.is_finite() {
+        return None;
+    }
+    if gradient_norm2 <= f64::EPSILON {
+        return Some((zeros_vector::<P::Scalar, P::Dim>(n), 0.0));
+    }
+    let gradient_norm = gradient_norm2.sqrt();
+    let tolerance = (options.tr.cg_tolerance as f64) * gradient_norm;
+    let radius = state.radius;
+    let max_iters = options.tr.max_cg_iters as usize;
+
+    DenseVector::set_zero(&mut state.direction);
+    for (r, g) in DenseVector::as_mut_slice(&mut state.residual)
+        .iter_mut()
+        .zip(DenseVector::as_slice(grad))
+    {
+        *r = -*g;
+    }
+    state.conjugate.copy_from(&state.residual);
+    let mut rr = dot(
+        DenseVector::as_slice(&state.residual),
+        DenseVector::as_slice(&state.residual),
+    );
+    let mut boundary = false;
+
+    for _ in 0..max_iters {
+        if !apply(
+            DenseVector::as_slice(&state.conjugate),
+            DenseVector::as_mut_slice(&mut state.hessian_product),
+        ) {
+            return None;
+        }
+        let php = dot(
+            DenseVector::as_slice(&state.conjugate),
+            DenseVector::as_slice(&state.hessian_product),
+        );
+        if php <= 0.0 {
+            let tau = boundary_step(
+                DenseVector::as_slice(&state.direction),
+                DenseVector::as_slice(&state.conjugate),
+                radius,
+            );
+            DenseVector::axpy(
+                &mut state.direction,
+                P::Scalar::from_f64(tau).expect("tau fits"),
+                &state.conjugate,
+            );
+            boundary = true;
+            break;
+        }
+        let alpha = rr / php;
+
+        let mut exceeds = false;
+        let mut norm2 = 0.0;
+        for (d, p) in DenseVector::as_slice(&state.direction)
+            .iter()
+            .zip(DenseVector::as_slice(&state.conjugate))
+        {
+            let value = d.to_f64().expect("scalar") + alpha * p.to_f64().expect("scalar");
+            norm2 += value * value;
+            if norm2 >= radius * radius {
+                exceeds = true;
+                break;
+            }
+        }
+        if exceeds {
+            let tau = boundary_step(
+                DenseVector::as_slice(&state.direction),
+                DenseVector::as_slice(&state.conjugate),
+                radius,
+            );
+            DenseVector::axpy(
+                &mut state.direction,
+                P::Scalar::from_f64(tau).expect("tau fits"),
+                &state.conjugate,
+            );
+            boundary = true;
+            break;
+        }
+
+        let alpha = P::Scalar::from_f64(alpha).expect("alpha fits");
+        DenseVector::axpy(&mut state.direction, alpha, &state.conjugate);
+        DenseVector::axpy(&mut state.residual, -alpha, &state.hessian_product);
+
+        let rr_new = dot(
+            DenseVector::as_slice(&state.residual),
+            DenseVector::as_slice(&state.residual),
+        );
+        if rr_new.sqrt() <= tolerance {
+            break;
+        }
+        let beta = P::Scalar::from_f64(rr_new / rr).expect("beta fits");
+        let residual = DenseVector::as_slice(&state.residual);
+        let conjugate = DenseVector::as_mut_slice(&mut state.conjugate);
+        for (p, r) in conjugate.iter_mut().zip(residual) {
+            *p = *r + beta * *p;
+        }
+        rr = rr_new;
+    }
+
+    if !apply(
+        DenseVector::as_slice(&state.direction),
+        DenseVector::as_mut_slice(&mut state.hessian_direction),
+    ) {
+        return None;
+    }
+    let predicted = -dot(
+        DenseVector::as_slice(grad),
+        DenseVector::as_slice(&state.direction),
+    ) - 0.5
+        * dot(
+            DenseVector::as_slice(&state.direction),
+            DenseVector::as_slice(&state.hessian_direction),
+        );
+
+    state.boundary = boundary;
+    Some((state.direction.clone(), predicted))
+}
+
 impl<P: Params, H: HessianStorage<P::Scalar>> Algorithm<P, H> for Optimizer<P, H> {
     fn reset(&mut self, dims: usize) {
         self.state = Some(State {
@@ -149,128 +276,26 @@ impl<P: Params, H: HessianStorage<P::Scalar>> Algorithm<P, H> for Optimizer<P, H
         h: &H,
     ) -> Option<Step<P::Scalar, P::Dim>> {
         let state = self.state.as_mut().expect("reset() must be called first");
-        let n = grad.len();
-        let gradient_norm2 = dot(DenseVector::as_slice(grad), DenseVector::as_slice(grad));
-        if !gradient_norm2.is_finite() {
-            return None;
-        }
-        if gradient_norm2 <= f64::EPSILON {
-            return Some((zeros_vector::<P::Scalar, P::Dim>(n), 0.0));
-        }
-        let gradient_norm = gradient_norm2.sqrt();
-        let tolerance = (self.options.tr.cg_tolerance as f64) * gradient_norm;
-        let radius = state.radius;
-        let max_iters = self.options.tr.max_cg_iters as usize;
+        let mut apply = |vector: &[P::Scalar], out: &mut [P::Scalar]| {
+            h.mul_vec_into(vector, out);
+            true
+        };
+        solve_with_operator(&self.options, state, grad, &mut apply)
+    }
 
-        // d = 0, r = -g, p = r.
-        DenseVector::set_zero(&mut state.direction);
-        for (r, g) in DenseVector::as_mut_slice(&mut state.residual)
-            .iter_mut()
-            .zip(DenseVector::as_slice(grad))
-        {
-            *r = -*g;
-        }
-        state.conjugate.copy_from(&state.residual);
-        let mut rr = dot(
-            DenseVector::as_slice(&state.residual),
-            DenseVector::as_slice(&state.residual),
-        );
-        let mut boundary = false;
+    fn supports_hessian_vector(&self, _options: &Options) -> bool {
+        true
+    }
 
-        for _ in 0..max_iters {
-            h.mul_vec_into(
-                DenseVector::as_slice(&state.conjugate),
-                DenseVector::as_mut_slice(&mut state.hessian_product),
-            );
-            let php = dot(
-                DenseVector::as_slice(&state.conjugate),
-                DenseVector::as_slice(&state.hessian_product),
-            );
-            if php <= 0.0 {
-                // Negative curvature: move to the trust-region boundary.
-                let tau = boundary_step(
-                    DenseVector::as_slice(&state.direction),
-                    DenseVector::as_slice(&state.conjugate),
-                    radius,
-                );
-                DenseVector::axpy(
-                    &mut state.direction,
-                    P::Scalar::from_f64(tau).expect("tau fits"),
-                    &state.conjugate,
-                );
-                boundary = true;
-                break;
-            }
-            let alpha = rr / php;
-
-            // Stop at the boundary when the CG iterate leaves the region.
-            let mut exceeds = false;
-            let mut norm2 = 0.0;
-            for (d, p) in DenseVector::as_slice(&state.direction)
-                .iter()
-                .zip(DenseVector::as_slice(&state.conjugate))
-            {
-                let value = d.to_f64().expect("scalar") + alpha * p.to_f64().expect("scalar");
-                norm2 += value * value;
-                if norm2 >= radius * radius {
-                    exceeds = true;
-                    break;
-                }
-            }
-            if exceeds {
-                let tau = boundary_step(
-                    DenseVector::as_slice(&state.direction),
-                    DenseVector::as_slice(&state.conjugate),
-                    radius,
-                );
-                DenseVector::axpy(
-                    &mut state.direction,
-                    P::Scalar::from_f64(tau).expect("tau fits"),
-                    &state.conjugate,
-                );
-                boundary = true;
-                break;
-            }
-
-            // Accept the CG iterate: d += alpha p, r -= alpha H p.
-            let alpha = P::Scalar::from_f64(alpha).expect("alpha fits");
-            DenseVector::axpy(&mut state.direction, alpha, &state.conjugate);
-            let neg_alpha = -alpha;
-            DenseVector::axpy(&mut state.residual, neg_alpha, &state.hessian_product);
-
-            let rr_new = dot(
-                DenseVector::as_slice(&state.residual),
-                DenseVector::as_slice(&state.residual),
-            );
-            if rr_new.sqrt() <= tolerance {
-                break;
-            }
-            // p = r + beta p.
-            let beta = P::Scalar::from_f64(rr_new / rr).expect("beta fits");
-            let residual = DenseVector::as_slice(&state.residual);
-            let conjugate = DenseVector::as_mut_slice(&mut state.conjugate);
-            for (p, r) in conjugate.iter_mut().zip(residual) {
-                *p = *r + beta * *p;
-            }
-            rr = rr_new;
-        }
-
-        // Predicted reduction of the quadratic model.
-        h.mul_vec_into(
-            DenseVector::as_slice(&state.direction),
-            DenseVector::as_mut_slice(&mut state.hessian_direction),
-        );
-        let predicted = -dot(
-            DenseVector::as_slice(grad),
-            DenseVector::as_slice(&state.direction),
-        ) - 0.5
-            * dot(
-                DenseVector::as_slice(&state.direction),
-                DenseVector::as_slice(&state.hessian_direction),
-            );
-
-        state.boundary = boundary;
-        Some((state.direction.clone(), predicted))
+    fn solve_hessian_vector(
+        &mut self,
+        grad: &Vector<P::Scalar, P::Dim>,
+        apply_hessian: &mut OperatorApply<'_, P::Scalar>,
+        _diagonal: Option<&[P::Scalar]>,
+        _apply_preconditioner: &mut OperatorApply<'_, P::Scalar>,
+    ) -> Option<Step<P::Scalar, P::Dim>> {
+        let state = self.state.as_mut().expect("reset() must be called first");
+        solve_with_operator(&self.options, state, grad, apply_hessian)
     }
 
     fn on_good_step(&mut self, quality: f64) {
@@ -297,6 +322,10 @@ impl<P: Params, H: HessianStorage<P::Scalar>> Algorithm<P, H> for Optimizer<P, H
     fn save_final_system(&mut self, h: &H, cost: Cost) {
         self.final_h = Some(h.clone());
         self.final_cost = cost;
+    }
+
+    fn clear_final_system(&mut self) {
+        self.final_h = None;
     }
 
     fn covariance(&self, options: &CovarianceOptions) -> Option<FinalCovariance> {

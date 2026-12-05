@@ -12,15 +12,31 @@ use tinyopt::backend::{
 use tinyopt::block_sparse::{BlockSparseLdlt, BlockSparseMat};
 use tinyopt::block_sparse_types;
 use tinyopt::optimizers::lm;
+use tinyopt::options::{LinearSolverOptions, PcgPreconditioner};
+use tinyopt::sparse::SparseLinearSolvers;
 use tinyopt::{Cost, Options, Params, Summary};
 
 block_sparse_types!(TwoThree, [2, 3]);
 block_sparse_types!(Threes, [3]);
+block_sparse_types!(OneTwo, [1, 2]);
 
 type H = BlockSparseMat<TwoThree, f64>;
 type Vx = Vector<f64, Dynamic>;
 
 const TARGET: [f64; 5] = [1.0, 2.0, 3.0, 4.0, 5.0];
+
+fn symmetric_dense(a: &tinyopt::sparse::SparseMatrix<f64>) -> Matrix<f64, Dynamic> {
+    let lower = a.to_lower();
+    let mut dense = lower.to_dense();
+    for col in 0..lower.ncols() {
+        for (row, value) in lower.column(col) {
+            if row > col {
+                dense.set_elem(col, row, value);
+            }
+        }
+    }
+    dense
+}
 
 fn dense_solve(a: &Matrix<f64, Dynamic>, b: &[f64]) -> Vec<f64> {
     let mut rhs = zeros_vector::<f64, Dynamic>(b.len());
@@ -118,6 +134,118 @@ fn schur_solver_matches_dense() {
     for j in 0..3 {
         for i in 0..3 {
             assert_relative_eq!(m.elem(i, j), inv.elem(2 + i, 2 + j), epsilon = 1e-9);
+        }
+    }
+}
+
+#[test]
+fn block_jacobi_pcg_uses_static_block_layout() {
+    let h = spd_block_matrix();
+    let dense = h.to_dense();
+    let b = [1.0, -2.0, 3.0, 0.5, 2.0];
+    let expected = dense_solve(&dense, &b);
+    let options = LinearSolverOptions {
+        method: LinearSolverMethod::Pcg,
+        pcg_preconditioner: PcgPreconditioner::BlockJacobi,
+        pcg_tolerance: 1e-12,
+        ..Default::default()
+    };
+    let sparse = h.to_sparse();
+    let mut sparse_solver = SparseLinearSolvers::new(options.clone());
+    assert!(sparse_solver.analyze_with_block_sizes(&sparse, 0, &[2, 3]));
+    let mut solver = BlockSparseLdlt::<TwoThree, f64>::new();
+    for num_reduced in [0, 2] {
+        assert!(solver.analyze_with_options(&h, num_reduced, &options));
+        assert!(solver.compute(&h));
+        let mut actual = vec![0.0; b.len()];
+        assert!(solver.solve_into(&h, &b, &mut actual));
+        for (got, want) in actual.iter().zip(&expected) {
+            assert_relative_eq!(*got, want, epsilon = 1e-9);
+        }
+    }
+}
+
+#[test]
+fn schur_jacobi_pcg_uses_static_reduced_block_layout() {
+    let h = spd_block_matrix();
+    let dense = symmetric_dense(&h.to_sparse());
+    let rhs = [1.0, -2.0, 3.0, 0.5, 2.0];
+    let expected = dense_solve(&dense, &rhs);
+    let options = LinearSolverOptions {
+        method: LinearSolverMethod::Pcg,
+        pcg_preconditioner: PcgPreconditioner::SchurJacobi,
+        pcg_tolerance: 1e-12,
+        ..Default::default()
+    };
+    let mut solver = BlockSparseLdlt::<TwoThree, f64>::new();
+    assert!(solver.analyze_with_options(&h, 2, &options));
+    assert!(solver.compute(&h));
+    let mut actual = vec![0.0; rhs.len()];
+    assert!(solver.solve_into(&h, &rhs, &mut actual));
+
+    for (got, want) in actual.iter().zip(&expected) {
+        assert_relative_eq!(*got, *want, epsilon = 1e-10);
+    }
+}
+
+#[test]
+fn additive_schwarz_pcg_uses_one_hop_block_overlap() {
+    let h = spd_block_matrix();
+    let dense = symmetric_dense(&h.to_sparse());
+    let rhs = [1.0, -2.0, 3.0, 0.5, 2.0];
+    let expected = dense_solve(&dense, &rhs);
+    let options = LinearSolverOptions {
+        method: LinearSolverMethod::Pcg,
+        pcg_preconditioner: PcgPreconditioner::AdditiveSchwarz,
+        pcg_tolerance: 1e-12,
+        ..Default::default()
+    };
+
+    let mut solver = BlockSparseLdlt::<TwoThree, f64>::new();
+    for num_reduced in [0, 2] {
+        assert!(solver.analyze_with_options(&h, num_reduced, &options));
+        assert!(solver.compute(&h));
+        let mut actual = vec![0.0; rhs.len()];
+        assert!(solver.solve_into(&h, &rhs, &mut actual));
+        for (index, (got, want)) in actual.iter().zip(&expected).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-10,
+                "reduced={num_reduced}, index={index}, got={got}, want={want}"
+            );
+        }
+    }
+}
+
+#[test]
+fn two_level_additive_schwarz_pcg_uses_block_aggregates() {
+    let mut h = BlockSparseMat::<OneTwo, f64>::with_counts(&[2, 2]);
+    for i in 0..6 {
+        h.set_entry(i, i, 4.0);
+        if i + 1 < 6 {
+            h.set_entry(i, i + 1, -1.0);
+        }
+    }
+    let dense = symmetric_dense(&h.to_sparse());
+    let rhs = [1.0, -2.0, 3.0, 0.5, 2.0, -1.5];
+    let expected = dense_solve(&dense, &rhs);
+    let options = LinearSolverOptions {
+        method: LinearSolverMethod::Pcg,
+        pcg_preconditioner: PcgPreconditioner::TwoLevelAdditiveSchwarz,
+        pcg_tolerance: 1e-12,
+        ..Default::default()
+    };
+
+    let mut solver = BlockSparseLdlt::<OneTwo, f64>::new();
+    for num_reduced in [0, 2] {
+        assert!(solver.analyze_with_options(&h, num_reduced, &options));
+        assert!(solver.compute(&h));
+        let mut actual = vec![0.0; rhs.len()];
+        assert!(solver.solve_into(&h, &rhs, &mut actual));
+        for (index, (got, want)) in actual.iter().zip(&expected).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-10,
+                "reduced={num_reduced}, index={index}, got={got}, want={want}"
+            );
         }
     }
 }

@@ -24,7 +24,8 @@ residual or Jacobian buffers.
   parameters), covariance export, robust losses, custom parameter types and
   manifold retractions.
 - Linear solvers: dense LDLT/LLT/LU/QR/SVD, sparse LDLT (AMD), CHOLMOD (optional)
-  and IC(0)-preconditioned CG.
+  and PCG with IC(k), modified/threshold IC, block-Jacobi, Schur-Jacobi, or
+  one-/two-level additive-Schwarz preconditioning.
 - Backends: [`nalgebra`](https://crates.io/crates/nalgebra) (static + dynamic) or
   [`faer`](https://crates.io/crates/faer) (dynamic).
 
@@ -734,6 +735,10 @@ pixi run bench-quick # run the short cross-library benchmark suite
 
 Use `pixi task list` to see all available tasks.
 
-## License
+## Roadmap 🗺️
+
+See [Tinyopt's roadmap](https://github.com/julien-michot/tinyopt#roadmap-%EF%B8%8F).
+
+## License 📑
 
 Apache-2.0. See the `LICENSE` file in the repository.
